@@ -464,6 +464,12 @@ impl Session {
                     bits: vol_rocompat,
                 });
             }
+            if !vol.superblock().valid_key_upgrade_layout() {
+                return Err(Error::Unsupported {
+                    feature: "writing a volume with an unsupported key-upgrade layout",
+                    bits: vol.superblock().incompatible_features.get(),
+                });
+            }
         }
         let cache = Arc::clone(cx.cache());
         Ok(Self {
@@ -823,6 +829,10 @@ impl Session {
     }
 
     /// Publish whatever is open, for `fsync` and for unmounting.
+    ///
+    /// File data rewritten in place changes no record, so there can be nothing
+    /// to publish and still data in the device's write cache. A commit flushes
+    /// that cache before its superblock; without one it is flushed here.
     pub fn sync(&self) -> Result<()> {
         let mut st = self.write_state();
         if st.broken.is_some() {
@@ -837,9 +847,14 @@ impl Session {
             .is_some_and(|o| o.mapped_at.is_none() && o.txn.edits() == 0)
         {
             st.close();
-            return Ok(());
         }
-        st.publish_or_revert(self.oid)
+        if st.open.is_some() {
+            return st.publish_or_revert(self.oid);
+        }
+        let cx = Arc::clone(&st.cx);
+        // The flush can take a while, and needs nothing the lock protects.
+        drop(st);
+        cx.device().flush().map_err(|_| Error::Io)
     }
 
     /// Publish an open transaction that has been sitting long enough.
@@ -1036,7 +1051,7 @@ impl Session {
             if space && !quota {
                 return Err(Error::QuotaExceeded);
             }
-            if txn.xid() >= until {
+            if !txn.may_reclaim(until) {
                 return Err(if space {
                     Error::QuotaExceeded
                 } else {
@@ -1131,7 +1146,7 @@ impl Session {
             let run_end = end.max(self.promised().run_end(ino, first, limit));
             let need_reclaim = {
                 let open = st.open.as_ref().expect("just opened");
-                open.txn.xid() < until && open.txn.available_data() < run_end - first
+                open.txn.may_reclaim(until) && open.txn.available_data() < run_end - first
             };
             if need_reclaim {
                 st.publish_or_revert(self.oid)?;
@@ -1144,7 +1159,7 @@ impl Session {
                 .writeback_target(&mut open.txn, ino, first, run_end - first)
             {
                 Ok(target) => break target,
-                Err(Error::NoSpace) if open.txn.xid() < until => {
+                Err(Error::NoSpace) if open.txn.may_reclaim(until) => {
                     st.publish_or_revert(self.oid)?;
                     st.begin(self.oid)?;
                 }
@@ -1473,7 +1488,7 @@ impl State {
             if space && !quota {
                 return Err(Error::QuotaExceeded);
             }
-            if txn.xid() >= until {
+            if !txn.may_reclaim(until) {
                 return Err(if space { Error::QuotaExceeded } else { Error::NoSpace });
             }
             // Only previously queued releases can extend this deadline.
@@ -1499,7 +1514,7 @@ impl State {
         loop {
             self.begin(oid)?;
             let open = self.open.as_ref().expect("open for draining");
-            if !open.txn.queue_pressure() || open.txn.xid() >= until {
+            if !open.txn.queue_pressure() || !open.txn.may_reclaim(until) {
                 self.reclaim_until = Some(open.txn.reclaim_until());
                 return Ok(());
             }
