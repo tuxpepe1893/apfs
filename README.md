@@ -34,8 +34,12 @@ Mounting and writing
   runs on a MacBook Neo (J700) and a MacBook Air M2 (J413).
 - **Inspection CLI (`apfuse`)** has commands that write (format, volume
   create/delete, snapshot management). Point them at images or disposable
-  disks. `aurora-stub` (boot stub management, [docs/stub-updates.md](docs/stub-updates.md))
-  has only been run against images.
+  disks. Tests of [boot stub changes](docs/stub-updates.md) use images.
+- **System firmware (`aurora-stub sysfw`)** supports [read-only inspection,
+  verified downloads and offline staging](docs/sysfw-upgrade.md). The
+  [ARM64 VM tests](harness/vm/sysfw/README.md) use an M1 MacBook Air profile.
+  Read-only checks also ran on a physical M1 MacBook Air (J313). Live firmware
+  installation is disabled.
 - **After a failed commit** (for example an I/O error mid-transaction) the
   mount stops writing and returns `EIO` until it is unmounted and mounted
   again (`crates/apfuse-fs/src/session.rs`, `broken`).

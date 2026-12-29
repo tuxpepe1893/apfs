@@ -97,6 +97,12 @@ directories in place. It needs the same stub and iSCPreboot inputs as
 `upgrade-stub`. Before it arms Finish Installation it checks for an open
 upgrade, adequate free space, an external power source on laptops, matching
 boot directories and a single policy generation matching the enrolled image.
+Both commands refuse a pending or unreadable system firmware record.
+On a live Mac they also require consistent boot evidence. The current build
+and ticket digest are rechecked before startup selection. A development
+exception to the OS qualification table cannot waive these checks.
+See [system firmware inspection](sysfw-upgrade.md).
+
 The two commands share an upgrade record and journal. A successful Stage 1
 update verifies the new enrollment and the original active boot directories
 before removing the previous image. A failed or ambiguous verification keeps

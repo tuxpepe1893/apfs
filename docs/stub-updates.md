@@ -31,7 +31,11 @@ where the installer's `step2.sh` runs `bputil` and `kmutil` and asks for macOS
 administrator credentials twice. A firmware change also needs macOS once,
 before that, to personalize the new firmware for this Mac.
 
-## Safety rules the tool keeps
+## Safety rules for stub changes
+
+The rules below describe stub transactions. For system firmware,
+[`sysfw download` and `sysfw stage --output`](sysfw-upgrade.md) write private
+files without `--commit`. No `sysfw` command accepts `--commit`.
 
 - Without `--commit`, every command prints the exact operations it would
   carry out and writes nothing. With it, the device is opened exclusively
@@ -83,9 +87,10 @@ unreadable. The firmware version verdict remains separate. Linux can expose
 factory data inside a partition named `firmware`. Never use the partition
 label or its size as a firmware update boundary.
 
-For the full `aurora-stub sysfw status|plan|stage` design, fixture staging
-prototype, and remaining gates before live system firmware writes, see
-[docs/sysfw-upgrade.md](sysfw-upgrade.md).
+See [system firmware updates](sysfw-upgrade.md) for release discovery,
+verified downloads, offline staging and read-only verification. Live
+installation remains disabled. A newer system release does not automatically
+qualify a stub build.
 
 ## Staging a new Stage 1
 

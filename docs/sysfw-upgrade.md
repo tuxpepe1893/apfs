@@ -1,145 +1,236 @@
-# System firmware inspection, planning, and staging from Linux
+# Inspecting and rehearsing Apple silicon system firmware updates from Linux
 
-An Apple silicon Mac's system firmware (LLB / iBoot1, auxiliary boot firmware,
-SEP OS, and system recoveryOS) must be at least as new as any OS stub booted on
-the machine (`aurora-stub create`, `policy`, and `upgrade-stub` enforce the
-27.2 floor).
+`aurora-stub sysfw` inventories a Mac, finds restore images in Apple's catalog,
+verifies downloads, and rehearses preparation on private files. **Live firmware
+installation is disabled.** `sysfw upgrade` reports unmet requirements and
+exits 6. No `sysfw` action writes to physical firmware, requests a signing
+nonce, selects a startup disk, reboots, or initiates recovery.
 
-> **Beta scope note:** For the 27.2 beta, system firmware upgrades stay out of
-> scope for automated Linux execution: users update macOS to 27.2 or newer first
-> (or run a proven non-erase DFU update restore) before running
-> `aurora-stub upgrade-stub`. `aurora-stub sysfw stage` is an offline and
-> fixture-verified prototype of Step 1 of the post-beta Linux-native upgrade
-> pipeline. Live hardware writes remain unconditionally refused.
+System firmware includes the early boot chain shared by all OS installations.
+The OS firmware used by a boot stub, Aura Stage 1 and Linux packages have
+separate update paths. [Upgrading a stub](upgrade-stub.md) requires adequate
+system firmware and its own hardware qualification.
 
-## Commands
+## Inventory and release selection
 
-### `aurora-stub sysfw status`
-
-Read-only inventory of a Mac's system firmware state and storage layout:
-
-- Reads `iSCPreboot` `SFR/current/{SystemVersion.plist,apticket.der}`, optional
-  `SFR/fallback/SystemVersion.plist`, pending `SFR/proposed/` entries, and all
-  `SystemRecovery/<nsih>` records.
-- Reads `/proc/device-tree/chosen/asahi,{system-fw,iboot1,os-fw,iboot2}-version`.
-- Parses `/sys/firmware/apple/adt` (or offline `--adt <file>`) purely by ADT
-  properties (no chip or board tables):
-  - Presence of `/defaults/pcie-nand-boot-supported` selects PCIe NAND (`0x0e`
-    ANS FW/Boot namespace resolved by ADT type code, never by hardcoded NSID).
-  - Absence with validated disjoint `spinor/firmware` extents selects SPI NOR
-    and checks disjointness against `syscfg` and `anvram`.
-  - ANS EAN (`0x0d`) is mapped by ADT type code on both backends and its 4 KiB
-    directory header is checked including its CRC-32/ISO-HDLC at offset `0xffc`.
-- Exit codes: `0` (meets `--target`), `3` (below target), `4` (unknown),
-  `5` (inconsistent: `/chosen` and `SFR/current` disagree, or `SFR/proposed/`
-  contains pending entries from an unfinished staging step).
-
-### `aurora-stub sysfw plan`
-
-Runs `status`, validates an optional `--ipsw <file|https URL>` for a matching
-`RestoreBehavior == "Update"` BuildIdentity, checks `--disk` for an
-`Apple_APFS_Recovery` container (`dfu-update` refuses disks without one), and
-prints the ordered steps for the chosen `--route`:
-
-- `dfu-update` (default, proven): non-erase DFU update restore from a second
-  Linux host with `idevicerestore`.
-- `macos-update` (proven): Software Update inside an installed macOS volume.
-- `recovery-install`: Apple installer run inside recoveryOS onto a throwaway
-  APFS volume.
-- `installer-usb`: external HFS+ installer media (full macOS install, not a
-  standalone firmware-only prompt).
-- `stub-finish`: refused (a stub newer than system firmware stalls at the Apple
-  logo).
-- `linux-native`: refused for live execution until the open gates below close;
-  use `sysfw stage` for offline and fixture validation.
-
-### `aurora-stub sysfw stage`
-
-Prototype of Step 1 of the Linux upgrade flow. Validates inputs and builds
-verified staged artifacts for offline review and regular-file fixtures without
-touching live hardware:
+Set `ISC` to the Mac's iSCPreboot partition and `DISK` to its entire internal
+disk after identifying them. Do not assume that partition numbers are the same
+across machines. These examples need permission to read the devices.
 
 ```sh
-# Offline dry-run validation against an IPSW or SFR OTA archive
-aurora-stub sysfw stage \
-  --isc isc-fixture.img \
-  --adt board.adt \
-  --ean ean-fixture.img \
-  --ipsw UniversalMac_27.2.1_26B131_Restore.ipsw \
-  --apticket personalized-sfr.im4m \
-  --dry-run
-
-# Materialize verified staged artifacts + stage-plan.json receipts
-aurora-stub sysfw stage ... --output ./staged-bundle
-
-# Stage SFR/proposed and EAN A/B slot swap into regular-file fixtures
-aurora-stub sysfw stage ... \
-  --stage-isc-image isc-fixture.img \
-  --stage-ean-image ean-fixture.img \
-  --swap-ean
+sudo aurora-stub sysfw status --isc "$ISC" --disk "$DISK" --json
+sudo aurora-stub sysfw history --isc "$ISC"
+sudo aurora-stub sysfw plan --isc "$ISC" --route macos-update --target 27.3.1
 ```
 
-What `sysfw stage` verifies and builds:
+* `SFR/current/SystemVersion.plist` records an installed version and build.
+  `SFR/current/apticket.der` supplies the board and chip identifiers.
+  `history` reports the available current, fallback, proposal and SystemRecovery
+  records. These records do not provide a chronological log of every install.
+* The boot loader publishes firmware versions under `/proc/device-tree/chosen`.
+  Aurora, Asahi and unprefixed aliases must agree. A boot that reports `27.2`
+  can meet a `27.2` minimum while the recorded release is `27.2.1`. That
+  observation cannot confirm the running patch level.
+* Even an empty `SFR/proposed` directory can indicate an interrupted update.
+  A pending proposal or contradictory records block planning another update.
+  A recovery container in the GPT only establishes its presence.
+* `plan` prints the steps for a route. Its default is `dfu-update`. Other
+  advisory routes are `macos-update`, `recovery-install` and `installer-usb`.
+  `stub-finish` and `linux-native` are refused. No route runs a command.
 
-1. **Preflight guards:** refuses `Verdict::Inconsistent` (including any
-   existing `SFR/proposed/` directory), refuses downgrades below installed SFR,
-   requires `--allow-same-version` for same-version rehearsals, rejects corrupt
-   EAN directory CRCs, and refuses missing `RecoveryOSContainer` when `--disk`
-   is supplied.
-2. **Archive & manifest check:** opens either a full IPSW (`BuildManifest.plist`)
-   or an SFR OTA ZIP (`AssetData/boot/BuildManifest.plist`), selects the unique
-   `RestoreBehavior == "Update"` BuildIdentity for `(ApBoardID, ApChipID)` (or
-   explicit offline selector), classifies payloads purely from BuildManifest
-   `Info` flags (`IsFirmwarePayload`, `IsSecondaryFirmwarePayload`,
-   `IsiBootEANFirmware`, `IsiBootNonEssentialFirmware`, `SEP`/`SEPPatches`,
-   `IsFTAB`), parses each payload as `IM4P`, and verifies its SHA-384 digest
-   against the BuildManifest `Digest`.
-3. **Personalization & IMG4 stitching (`--apticket`):** checks the `IM4M`
-   properties (`BORD`, `CHIP`, `SDOM`, and `ECID` against `iSCPreboot` when
-   supplied), verifies every present object `DGST`, stitches each `IM4P` + `IM4M`
-   into an `IMG4`, and round-trip parses the stitched output.
-4. **Boot-hash-aware EAN A/B bundle staging:** compares the currently booted
-   `SFR/current/apticket.der` SHA-384 against `ifw2`'s inner header hash so a
-   fallback boot stages into `ifw1` rather than overwriting the running slot;
-   otherwise stages into `ifw2` with monotonic generation (`max(ifw1, ifw2) + 1`,
-   never triggering a reset ceiling) and prepares the atomic `ifw1` <-> `ifw2`
-   directory key swap. In `--stage-ean-image` fixture mode, payload writes are
-   flushed before rewriting the 4 KiB directory header with a fresh CRC-32, and
-   read-back verifies both the staged slot and byte-identical preservation of
-   the fallback slot.
-5. **ADT-selected boot-firmware output:**
-   - **PCIe NAND (`0x0e`):** builds the 16 KiB-aligned firmware payload stream
-     and the 4 KiB-padded v1 host snapshot descriptor (272-byte table of 4 KiB
-     block extents), checking total size against the ADT `0x0e` namespace limit.
-   - **SPI NOR:** records validated disjoint `spinor/firmware` extents from the
-     ADT (`syscfg` and `anvram` kept disjoint) and emits the primary boot
-     payload for offline inspection.
-6. **Atomic `SFR/proposed/` fixture staging:** in `--stage-isc-image` mode,
-   writes `SystemVersion.plist`, `RestoreVersion.plist`, `apticket.der`,
-   `sep-firmware.img4`, and optional `sep-patches.img4` in a single APFS
-   transaction leaving `SFR/current/` and all `<vgid>/LocalPolicy/` trees
-   untouched, then re-opens the container read-only to verify every file's
-   SHA-256 and confirm `sysfw status` flags the pending proposal.
+The following unprivileged example uses the 2020 M1 MacBook Air
+(`MacBookAir10,1`, J313AP, T8103). Substitute the identifiers and installed
+version from your own inventory. The release numbers are examples.
+
+```sh
+aurora-stub sysfw list --product MacBookAir10,1
+aurora-stub sysfw check --board-id 0x26 --chip-id 0x8103 --current 27.2.1 --json
+```
+
+`list` and `check` also accept `--isc` or a saved `--adt`. The
+[Apple Mac restore catalog](https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml)
+maps board and chip IDs to the product. Only explicit restore records are
+considered. Selection uses numeric version order. Use `--target` or `--build`
+to select a particular release. When a version has multiple builds, specify
+the build. A listing does not establish current signing eligibility, and a
+saved catalog may be stale.
+
+## Download and verify an IPSW
+
+Use a private directory owned by the invoking user. A UniversalMac restore
+image can require tens of gigabytes. The download uses `curl` and
+`/usr/bin/openssl` on Linux.
+
+```sh
+cache="$HOME/.cache/aurora-stub/ipsw"
+aurora-stub sysfw download --cache-dir "$cache" --board-id 0x26 --chip-id 0x8103 \
+    --current 27.2.1 --target 27.3.1 --build 26C91 --json
+```
+
+Save the returned `path` as `IPSW` for the next steps. An existing cache
+directory must be private (0700). A download needs the board and chip from
+`--isc` or explicit IDs, and a known, strictly older installed version.
+Reissue the same command after interruption. The cache resumes a partial file
+only for the same length and strong ETag. It verifies the returned byte range
+before appending. Publication uses a no-replace rename.
+
+Both fresh files and cache hits must pass the catalog's SHA-1 transport
+checksum, the optional caller-supplied `--sha256` pin, the release and product
+checks, and the Update identity and payload checks below. The reported SHA-256
+can be used to detect a later change. A digest obtained from the same download
+does not independently authenticate the image.
+
+Pass `--catalog FILE` for a saved Apple XML feed. Add `--offline` to exclude
+network requests. In offline mode discovery requires a saved catalog and
+download requires a complete cache entry.
+
+## Check the candidate on the Mac
+
+```sh
+sudo aurora-stub sysfw upgrade --dry-run --isc "$ISC" --disk "$DISK" \
+    --ipsw "$IPSW" --target 27.3.1 --build 26C91 --json
+```
+
+With a local candidate, the read-only preflight uses the current SFR identity
+and checks the exact release if requested. Without a candidate it reports the
+inventory and open gates. A matching candidate still returns 6. A malformed
+or mismatched archive is refused.
+
+```sh
+sudo aurora-stub sysfw verify --isc "$ISC" --disk "$DISK" \
+    --target 27.3.1 --build 26C91 --expected-iboot mBoot-20457.61.4 --json
+```
+
+Use `verify` to compare a requested release with the recorded build and this
+boot's observations. `--expected-iboot` is optional. `health.release` reports
+this exact comparison separately from `minimum_version_verdict`. A match
+does not establish when an update happened, which slot booted, SEP commit,
+policy renewal, successful encrypted-volume unlock or a working fallback.
+Power and passive SEP diagnostics have separate results. Absent telemetry
+stays unknown. `os_stub` evaluates the default stub release independently.
+
+## Offline staging and receipts
+
+```sh
+aurora-stub sysfw stage --dry-run --offline --ipsw "$IPSW" \
+    --board-id 0x26 --chip-id 0x8103 --device-class j313ap --current 27.2.1
+aurora-stub sysfw stage --offline --ipsw "$IPSW" --device-class j313ap \
+    --current 27.2.1 --output ./rehearsal --json
+aurora-stub sysfw verify --bundle ./rehearsal --target 27.3.1 --build 26C91
+aurora-stub sysfw history --bundle ./rehearsal
+aurora-stub sysfw recover --bundle ./rehearsal
+```
+
+Staging defaults to preview. Explicit `--dry-run` rejects all output and
+fixture write flags. The archive may also be an HTTPS URL for range reads
+without `--offline`. This checks selected members only. Staging accepts either
+a restore IPSW or an SFR OTA with a single manifest at the expected location.
+
+* Selection requires one matching `RestoreBehavior=Update` identity. The
+  board, chip, class, build and security domain must agree with supplied
+  evidence. Staging's `--target` is a minimum, defaulting to 27.2. A declared
+  `--current` adds a downgrade check and never counts as boot evidence.
+  `--allow-same-version` permits an equal-version rehearsal only.
+* The effective `Img4PayloadType` is applied before verifying each selected
+  IM4P's SHA-384 digest. Primary boot and SEP firmware are required. Without
+  a ticket, output contains unpersonalized files under `payloads/`.
+* With a previously obtained `--apticket FILE`, every selected payload must
+  also match a ticket digest. The reader checks identity fields and the
+  resulting IMG4 structure. It does **not** validate Apple's signature chain,
+  obtain fresh device nonces or establish installation authorization.
+* An explicit `--output` must be a new directory under an existing parent.
+  A private sibling holds the working copies. Files are synchronized and
+  checked against `stage-plan.json` before the final rename.
+  `stage-plan.sha256` detects accidental changes to the receipt. Neither
+  file authenticates a bundle supplied by someone else. Keep tickets,
+  firmware, snapshots and the entire output directory private.
+
+For a rehearsal using existing **regular-file images**, name each selected
+image twice to identify both its input and the copy that may be edited.
+
+```sh
+aurora-stub sysfw stage --offline --ipsw "$IPSW" --apticket "$TICKET" \
+    --adt "$ADT" --isc "$ISC_IMAGE" --ean "$EAN_IMAGE" \
+    --stage-isc-image "$ISC_IMAGE" --stage-ean-image "$EAN_IMAGE" \
+    --output ./image-rehearsal
+```
+
+Only the copies in `fixtures/` are edited. iSCPreboot staging creates
+`SFR/proposed` in one APFS transaction and reads back the files. EAN staging
+requires a valid directory and CRCs, one slot matching the recorded ticket,
+valid generations and room for the replacements. It reads the new data back
+before changing the copied header and rechecks the preserved slot.
+`--swap-ean` exchanges slot keys on the copy when required by the plan.
+
+`verify --bundle` rechecks the receipt, expected files, lengths and hashes.
+`history --bundle` describes that rehearsal. `recover` requires a bundle
+directory and provides read-only diagnostics for complete, altered or
+interrupted copies. It never promotes or deletes files. Keep the original
+images and retry into a new directory if needed.
+
+## Storage discovery and isolation
+
+Live inventory prefers Aurora's
+[read-only sysfs ADT export](https://github.com/aurora-silicon/linux/blob/68bbf2afc50d83cce1a4edcc74c47e49a139ebd6/drivers/soc/apple/adt-sysfs.c).
+If that file is absent, root can inspect the
+[Aura reserved-memory ADT](https://github.com/aurora-silicon/aura/blob/92ffd525f23ceaca85fd1505dc7f3e64d79b5e5e/src/kboot.c#L15306-L15336)
+through an already exposed, uniquely identified `phram` device. Only the
+read-only MTD character alias is eligible. The parser reads headers and
+selected storage and model properties, skipping unrelated property values.
+It never loads a kernel module or copies the raw RAM tree to disk.
+
+The populated ADT distinguishes SPI NOR firmware extents from ANS PCIe NAND
+boot storage (type `0x0e`) and EAN (type `0x0d`). NVMe matching requires the
+Apple driver, correct namespace ID and exact capacity. With the SFR ticket
+present, the tool checks whether one IFW header matches its digest. It
+reports only the key, generation and match result. `ean_ticket_match`
+stays null if the comparison is unavailable or ambiguous. The physical
+active slot remains unverified even with a unique match. A saved restore ADT
+can contain empty NOR ranges. The Linux
+[firmware partition can include factory data](https://github.com/aurora-silicon/linux/blob/67ccfe0d813c0ef840058ff01e3de6bc228f4f73/arch/arm64/boot/dts/apple/spi1-nvram.dtsi#L40-L54).
+Do not infer a slot, an erase boundary or write permission from a partition
+name, number of regions or total size. NAND descriptors are inspection
+artifacts only.
+
+Supplying an image, `--adt`, `--ean` or `--fixture-root` isolates the inventory
+from live hardware. A snapshot reads `proc/device-tree` and `sys` relative to
+that directory. Missing values stay unknown. See the
+[offline ARM64 VM harness](../harness/vm/sysfw/README.md) for synthetic inputs,
+fault checks and optional private restore fixtures.
+
+## Exit codes and JSON
+
+`--json` prints a single result. Check both the exit code and the relevant
+fields. A successful rehearsal can return 3 or 4 because stage reports the
+original inventory's version verdict, independently of `published`.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Operation succeeded, requested comparison met, or bundle verified |
+| 1 | Invalid input, failed integrity check, refusal or I/O error |
+| 2 | Command usage or incompatible options |
+| 3 | System below target or a newer catalog release is available |
+| 4 | Insufficient evidence for the requested comparison |
+| 5 | Conflicting evidence, pending proposal or inconsistent bundle during recovery inspection |
+| 6 | Live installation disabled, with reasons in `open_live_commit_gates` |
 
 ## Safety boundary and open gates before live writes
 
-`sysfw stage` unconditionally refuses `--commit`, `--device`, `--container-uuid`,
-and `--journal`, and rejects symlinks or non-regular files (block devices,
-character devices, MTD partitions, directories) on every fixture flag.
+[Apple's software update requirements](https://support.apple.com/guide/security/secf683e0b36/web)
+include device-specific authorization and freshness. The
+[original Aurora staging proposal](https://github.com/aurora-silicon/apfs/pull/166)
+also identifies five outstanding requirements.
 
-Live hardware flashing stays disabled until all five gates close:
+1. **M2a.** Establish the real storage transaction and rollback semantics for
+   SPI NOR candidate headers and ANS boot snapshots.
+2. **M2b.** Obtain and verify fresh AP and SEP authorization through a
+   supported Linux interface.
+3. **M2c.** Establish SFR promotion, SEP commit, policy renewal, peripheral
+   updates and preservation of the existing startup and recovery paths.
+4. **M3.** Review and validate narrowly scoped kernel interfaces for these
+   operations.
+5. **M5.** Prove physical fallback and recovery for each supported Mac before
+   enabling a live write.
 
-1. **M2a (Storage write contracts):** opt-in Linux kernel interface for ANS
-   `0x0e` snapshot descriptor submission (vendor opcode `0xe1` / rollback `0xe2`)
-   and verified SPI NOR candidate-header A/B commit semantics across layouts.
-2. **M2b (TSS nonce acquisition):** safe Linux acquisition of the AP (`BNCH`)
-   and SEP (`snon`) nonce slots accepted by Apple TSS for SFR personalization
-   without corrupting SEP state.
-3. **M2c (Post-reboot promotion & SEP commit):** proof of whether normal boot
-   promotes `SFR/proposed/` + SEP firmware + `pnon` LocalPolicy renewal cleanly
-   without Apple's `boot-command=upgrade` stage, and confirmation of peripheral
-   updater requirements.
-4. **M3 (Kernel UAPI):** minimal, narrowly scoped, opt-in kernel interfaces for
-   the storage and nonce operations above.
-5. **M5 (Recovery & fallback proof):** proven per-Mac DFU revive and physical
-   A/B fallback verification before any live write, with explicit per-Mac go.
+A VM can exercise failure handling and synthetic transitions. Physical boot
+and fallback evidence remain independent requirements.
