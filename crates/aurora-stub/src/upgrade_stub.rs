@@ -66,6 +66,7 @@ use crate::session::{Options, Session};
 use crate::stage1;
 use crate::stage1_release::{self, Stage1Spec};
 use crate::stub::{self, Role, Stub, parse_uuid, uuid_text};
+use crate::sysfw;
 use crate::system::{Markers, SystemState};
 
 const STATE_SCHEMA_VERSION: u64 = 1;
@@ -1071,6 +1072,77 @@ fn note_stale_journal(path: &Path) {
     );
 }
 
+/// Keep the current build and ticket bound to preflight, even if a replacement
+/// has the same ProductVersion. The ticket digest only detects changes.
+#[derive(PartialEq, Eq)]
+pub(crate) struct UpgradeSfr {
+    release: sysfw::Release,
+    ticket_sha384: Option<[u8; 48]>,
+}
+
+impl UpgradeSfr {
+    fn facts(isc: &Path, is_image: bool) -> sysfw::Facts {
+        let mut facts = sysfw::Facts::default();
+        if let Err(e) = sysfw::read_isc(&mut facts, isc) {
+            facts.isc_error = Some(e.to_string());
+        }
+        // An image may belong to a different Mac. Never mix in the host's boot.
+        if !is_image {
+            sysfw::read_chosen(&mut facts, Path::new("/proc/device-tree/chosen"));
+        }
+        facts
+    }
+
+    fn check(facts: &sysfw::Facts, is_image: bool, floor: &str) -> Result<Self> {
+        if let Some(e) = &facts.isc_error {
+            refuse!("cannot check system firmware on iSCPreboot: {e}");
+        }
+        if facts.has_pending_sfr_proposed() {
+            refuse!("an unfinished system firmware update (SFR/proposed) blocks this upgrade");
+        }
+        let Some(current) = &facts.sfr else {
+            refuse!("cannot read SFR/current/SystemVersion.plist");
+        };
+        let sfr = &current.version;
+        if !sysfw::is_version(sfr) {
+            refuse!("SFR/current/SystemVersion.plist has no usable ProductVersion");
+        }
+        if !is_image
+            && (facts.sfr_ticket_sha384.is_none() || !crate::sysfw_health::build(&current.build))
+        {
+            refuse!("cannot bind preflight to the current system firmware build and ticket");
+        }
+        if firmware::version_gt(floor, sfr) {
+            refuse!(
+                "target firmware {floor} is newer than system firmware {sfr}. Start up macOS, update it \
+                 to {floor} or later in System Settings > General > Software Update, then run this again"
+            );
+        }
+        if !is_image && !facts.running_firmware_meets(floor) {
+            refuse!("cannot confirm running system firmware and iBoot1 against SFR/current");
+        }
+        Ok(Self {
+            release: current.clone(),
+            ticket_sha384: facts.sfr_ticket_sha384,
+        })
+    }
+
+    pub(super) fn read(isc: &Path, is_image: bool, floor: &str) -> Result<Self> {
+        Self::check(&Self::facts(isc, is_image), is_image, floor)
+    }
+
+    pub(crate) fn stage1(s: &Session, installed: &str) -> Result<Self> {
+        let Some(isc) = s.isc.as_deref() else {
+            refuse!("cannot confirm the system firmware floor without iSCPreboot");
+        };
+        let current = Self::read(isc, s.is_image, "27.2")?;
+        if firmware::version_gt(installed, &current.release.version) {
+            refuse!("the system firmware is below the installed stub firmware");
+        }
+        Ok(current)
+    }
+}
+
 fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     if args.commit && args.container.is_none() {
         refuse!("name the container with --container-uuid when passing --commit");
@@ -1110,19 +1182,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         refuse!("no installed Stage 1 to back up");
     };
     let installed = firmware::installed_release(&ro.stub)?;
-    let Some(sfr) = firmware::system_firmware_from_isc_only(&args.isc)? else {
-        refuse!("cannot confirm the system firmware floor");
-    };
-    let sfr = firmware::validate_version(&sfr)?;
-    if !ro.is_image {
-        let facts = crate::sysfw::gather(Some(&args.isc), Path::new("/proc/device-tree/chosen"), Path::new("/sys/class/mtd"));
-        if !facts.running_firmware_meets("27.2") {
-            refuse!("cannot confirm running system firmware and iBoot1 for Stage 1");
-        }
-    }
-    if firmware::version_gt(&installed.version, &sfr) || firmware::version_gt("27.2", &sfr) {
-        refuse!("the system firmware is below the required floor");
-    }
+    let sfr = UpgradeSfr::stage1(&ro, &installed.version)?;
     let Some(active) = boot::active(&ro.stub, Role::Preboot)? else {
         refuse!("no active boot directory");
     };
@@ -1230,6 +1290,9 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     }
     // Confirmation and preparing the replacement can take time. Sample
     // again under the exclusive open, before saving any recovery state.
+    if UpgradeSfr::stage1(&s, &state.target_firmware)? != sfr {
+        refuse!("system firmware changed during Stage 1 preflight");
+    }
     if !args.skip_power_check || !s.is_image {
         check_upgrade_power(false)?;
     }
@@ -1253,6 +1316,9 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     state = seal_staging(&s.journal)?;
     state.phase = Phase::Staged;
     state.save(&state_path)?;
+    if UpgradeSfr::stage1(&s, &state.target_firmware)? != sfr {
+        refuse!("system firmware changed while staging Stage 1. Keep the upgrade records");
+    }
     drop(s);
     select_for_recovery(startup, &mut state)?;
     state.phase = Phase::ReadyForRecovery;
@@ -1376,7 +1442,7 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
     let state = UpgradeState::load(&state_path, &s.stub.uuid, &s.stub.vgid)?;
     let sys = SystemState::read(&s.stub)?;
     let inst = firmware::installed_release(&s.stub).ok();
-    let sfr = firmware::system_firmware_from_isc(Some(&args.isc))?;
+    let facts = UpgradeSfr::facts(&args.isc, s.is_image);
     let isc_ro = Isc::open(&args.isc, false)?;
     let listing = isc_ro.listing()?;
     let live_policy = listing.contains_key(&s.stub.vgid);
@@ -1401,8 +1467,12 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
     }
     println!(
         "  system fw:       {}",
-        sfr.as_deref().unwrap_or("unknown")
+        facts.system_firmware().unwrap_or("unknown")
     );
+    // An incomplete system update must not hide the journal or rollback status.
+    if let Err(e) = UpgradeSfr::check(&facts, s.is_image, &args.firmware) {
+        println!("  new upgrade:     blocked by system firmware ({e})");
+    }
     println!(
         "  iSCPreboot:      live policy={}, retired (.before-upgrade)={}, total live groups={}",
         yes(live_policy),
@@ -1422,16 +1492,21 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
         inst.as_ref().map(|r| r.device_class.as_str()),
     ) {
         let table = QualificationTable::load(args.qualified_data.as_deref())?;
-        let eval = table.evaluate(&soc, &board, &args.firmware, None);
-        println!(
-            "  qualification:   {soc}/{board} -> {} qualified={} (fwabi_ok={}, hardware_ok={})",
-            args.firmware,
-            yes(eval.qualified),
-            yes(eval.fwabi_ok),
-            yes(eval.hardware_ok)
-        );
-        for reason in &eval.reasons {
-            println!("    note: {reason}");
+        match crate::upgrade_host::os_qualification(&table, &soc, &board, &args.firmware) {
+            Ok(eval) => {
+                println!(
+                    "  OS qualification: {soc}/{board} -> {} ({}) qualified={} (fwabi_ok={}, hardware_ok={})",
+                    args.firmware,
+                    eval.matched_build.as_deref().unwrap_or("?"),
+                    yes(eval.qualified),
+                    yes(eval.fwabi_ok),
+                    yes(eval.hardware_ok)
+                );
+                for reason in &eval.reasons {
+                    println!("    note: {reason}");
+                }
+            }
+            Err(e) => println!("  OS qualification: unknown ({e})"),
         }
     }
 
@@ -2412,20 +2487,15 @@ where
     )?;
 
     // Check system firmware floor (HARD refuse, never overridable).
-    let Some(sfr) = firmware::system_firmware_from_isc_only(&args.isc)? else {
-        refuse!(
-            "cannot read system firmware version from {} (SFR/current/SystemVersion.plist)",
-            args.isc.display()
-        );
+    let is_image = ro.is_image;
+    let current = UpgradeSfr::read(&args.isc, is_image, &args.firmware)?;
+    let sfr = &current.release.version;
+    let recheck_sfr = || {
+        if UpgradeSfr::read(&args.isc, is_image, &args.firmware)? != current {
+            refuse!("system firmware changed after preflight");
+        }
+        Ok(())
     };
-    let sfr = firmware::validate_version(&sfr)?;
-    if firmware::version_gt(&args.firmware, &sfr) {
-        refuse!(
-            "target firmware {target} is newer than system firmware {sfr}. Start up macOS, update it \
-             to {target} or later in System Settings > General > Software Update, then run this again",
-            target = args.firmware
-        );
-    }
 
     // Keep the stricter policy until staging, even after the resize has succeeded.
     let grow_target_bytes = args.grow_target_mb.saturating_mul(1 << 20);
@@ -2657,7 +2727,7 @@ where
         },
         &args.firmware,
         &ipsw_build,
-        &sfr,
+        sfr,
     ).map_err(|e| Error::Refused(format!(
         "restore media preflight failed before backup. No upgrade started. {e}"
     )))?;
@@ -2749,6 +2819,7 @@ where
     if let Some(selection) = &args.selection {
         selection.recheck(&ro.stub, true)?;
     }
+    recheck_sfr()?;
     if let Some(path) = &stale_journal {
         archive_stale_journal(path)?;
     }
@@ -2784,7 +2855,7 @@ where
     // Backup verification can take minutes. Leave the verified backups and
     // the BackedUp record available to checked rollback on refusal.
     let verify_before_staging = |grown: bool| {
-        require_power().map_err(|e| {
+        require_power().and_then(|()| recheck_sfr()).map_err(|e| {
             let reason = match e {
                 Error::Refused(reason) => reason,
                 other => other.to_string(),
@@ -2855,6 +2926,7 @@ where
             None,
             Some((&state_path, &state)),
         )?;
+        recheck_sfr()?;
         media.stage(&mut stage_sess, staged_boot_obj)?;
         // Verify staged personalized boot objects before touching iSCPreboot.
         firmware::check_staged_for_retire(&stage_sess)?;
@@ -2881,6 +2953,8 @@ where
     };
 
     // ---- 6. Temporary NVRAM default swap (if target stub is default) ----
+    // Media writes can take minutes. Recheck before changing startup selection.
+    recheck_sfr()?;
     if let Some(plan) = &automatic {
         // Recheck selection, name and policy after the potentially lengthy media writes.
         let recheck = (|| -> Result<()> {
@@ -6488,6 +6562,94 @@ mod tests {
             Some(env.old_active.as_str())
         );
         assert_eq!(SystemState::read(&stub).unwrap().markers(), Markers::Installed);
+    }
+
+    #[test]
+    fn upgrade_sfr_needs_consistent_evidence_and_tracks_the_build_and_ticket() {
+        let mut f = sysfw::Facts {
+            sfr: Some(sysfw::Release {
+                version: "27.3".into(),
+                build: "26C62".into(),
+            }),
+            sfr_ticket_sha384: Some([1; 48]),
+            ..Default::default()
+        };
+        let check = |facts: &sysfw::Facts| UpgradeSfr::check(facts, false, "27.2");
+        assert!(UpgradeSfr::check(&f, true, "27.2").is_ok()); // image, no host boot
+        assert!(check(&f).is_err());
+        f.chosen_system_fw = Some("27.3".into());
+        assert!(check(&f).is_err());
+        f.chosen_iboot1 = Some("mBoot-20457.61.4".into());
+        let before = check(&f).unwrap();
+        f.sfr_ticket_sha384 = None;
+        assert!(check(&f).is_err());
+        f.sfr_ticket_sha384 = Some([1; 48]);
+        f.sfr.as_mut().unwrap().build = "?".into();
+        assert!(check(&f).is_err());
+        f.sfr.as_mut().unwrap().build = "26C63".into();
+        assert!(check(&f).unwrap() != before);
+        f.sfr.as_mut().unwrap().build = "26C62".into();
+        f.sfr_ticket_sha384 = Some([2; 48]);
+        assert!(check(&f).unwrap() != before);
+        f.chosen_system_fw = Some("27.2".into()); // both meet the floor but disagree
+        assert!(check(&f).is_err());
+        f.chosen_system_fw = Some("27.3".into());
+        f.isc_error = Some("unreadable ticket".into());
+        assert!(check(&f).is_err());
+        assert!(UpgradeSfr::check(&f, true, "27.2").is_err());
+        f.isc_error = None;
+        f.sfr.as_mut().unwrap().version = "28".into();
+        assert!(UpgradeSfr::check(&f, true, "27.2").is_err());
+        f.sfr = None;
+        assert!(check(&f).is_err());
+    }
+
+    #[test]
+    fn pending_sfr_blocks_both_upgrades_before_any_writes() {
+        let env = build_env("pending-sfr", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.dev_allow_unqualified = true;
+        let mut aura = base_upgrade_args(&env);
+        aura.policy_mode = PolicyMode::Stage1Only;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let proposed = "SFR/proposed/unfinished";
+        for empty in [false, true] {
+            refresh_inode(&env.isc_img);
+            let mut isc = Isc::open(&env.isc_img, true).unwrap();
+            if empty {
+                isc.remove(&[proposed.into()]).unwrap();
+            } else {
+                isc.write_new(&[(proposed.into(), vec![1])]).unwrap();
+            }
+            drop(isc);
+            refresh_inode(&env.isc_img);
+            let before = sha256(&fs::read(&env.isc_img).unwrap());
+            let err = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
+                .unwrap_err();
+            assert!(err.to_string().contains("SFR/proposed"), "{err}");
+            let err = run_aura(&aura, &mut startup).unwrap_err();
+            assert!(err.to_string().contains("SFR/proposed"), "{err}");
+            let s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: args.journal.clone(),
+                    isc: Some(env.isc_img.clone()),
+                    commit: false,
+                },
+                false,
+            )
+            .unwrap();
+            assert!(matches!(
+                crate::offer::check_stage1(&s).unwrap(),
+                crate::offer::Stage1Check::Refused(reason) if reason.contains("SFR/proposed")
+            ));
+            assert!(startup.history.is_empty());
+            assert!(!args.backup_dir.as_ref().unwrap().exists());
+            assert!(!args.state_path.as_ref().unwrap().exists());
+            assert!(!args.journal.as_ref().unwrap().exists());
+            assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+        }
     }
 
     #[test]

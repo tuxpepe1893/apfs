@@ -426,7 +426,7 @@ fn archive_stale_at(path: &Path, stamp: u64) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let src = CString::new(from.as_os_str().as_bytes())?;
@@ -438,8 +438,23 @@ fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+#[cfg(target_os = "macos")]
+pub(crate) fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let src = CString::new(from.as_os_str().as_bytes())?;
+    let dst = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both nul-terminated strings are alive through the rename.
+    let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::hard_link(from, to)?;
     fs::remove_file(from)
 }

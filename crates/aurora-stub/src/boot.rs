@@ -517,31 +517,49 @@ pub fn boot_policy_coih(path: &Path, vgid: &str, active: Option<&str>) -> Option
 /// The firmware the running system booted with, from `/proc/device-tree`,
 /// when it booted from this stub.
 pub fn chosen(vgid: &str) -> Option<Vec<(&'static str, String)>> {
+    chosen_at(Path::new("/proc/device-tree/chosen"), vgid)
+}
+
+fn chosen_at(dir: &Path, vgid: &str) -> Option<Vec<(&'static str, String)>> {
     let read = |name: &str| {
-        std::fs::read(format!("/proc/device-tree/chosen/{name}"))
-            .ok()
-            .map(|b| {
-                String::from_utf8_lossy(&b)
-                    .trim_end_matches('\0')
-                    .to_string()
-            })
+        std::fs::read(dir.join(name)).ok().map(|b| {
+            String::from_utf8_lossy(&b)
+                .trim_end_matches('\0')
+                .to_string()
+        })
     };
     if !read("apfs-preboot-uuid")?.eq_ignore_ascii_case(vgid) {
         return None;
     }
-    Some(
-        [
-            ("os-fw-version", "asahi,os-fw-version"),
-            ("system-fw-version", "asahi,system-fw-version"),
-            ("iboot2-version", "asahi,iboot2-version"),
-            ("aura-stage1-version", "aurora,aura-stage1-version"),
-            ("m1n1-stage1-version", "asahi,m1n1-stage1-version"),
-            ("m1n1-stage2-version", "asahi,m1n1-stage2-version"),
-        ]
-        .into_iter()
-        .filter_map(|(label, name)| Some((label, read(name)?)))
-        .collect(),
-    )
+    let mut facts = crate::sysfw::Facts::default();
+    crate::sysfw::read_chosen(&mut facts, dir);
+    // Policy retirement uses is_some() to protect the running group. Keep
+    // that binding on conflict, but supply no version evidence for cleanup.
+    if facts.chosen_conflict {
+        return Some(Vec::new());
+    }
+    let mut props: Vec<_> = [
+        ("os-fw-version", facts.chosen_os_fw),
+        ("system-fw-version", facts.chosen_system_fw),
+        ("iboot2-version", facts.chosen_iboot2),
+    ]
+    .into_iter()
+    .filter_map(|(label, value)| Some((label, value?)))
+    .collect();
+    for (label, name) in [
+        ("aura-stage1-version", "aurora,aura-stage1-version"),
+        ("m1n1-stage1-version", "asahi,m1n1-stage1-version"),
+        ("m1n1-stage2-version", "asahi,m1n1-stage2-version"),
+    ] {
+        let (prefixed, bare) = (read(name), read(label));
+        if prefixed.is_some() && bare.is_some() && prefixed != bare {
+            return Some(Vec::new());
+        }
+        if let Some(value) = prefixed.or(bare) {
+            props.push((label, value));
+        }
+    }
+    Some(props)
 }
 
 /// The volume group an NVRAM `boot-volume` value names: its last field.
@@ -632,6 +650,44 @@ mod tests {
     use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
     use std::io;
     use std::sync::Mutex;
+
+    #[test]
+    fn sysfw_postboot_aliases_stay_bound_to_the_running_group() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("aurora-boot-chosen-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let group = "49CCA624-02AB-43EA-97CA-88353FCAAE43";
+        let other = "74916C72-8C58-4D5B-B832-E20FD0AA5BB6";
+        let read = || chosen_at(&dir, group);
+        fs::write(dir.join("aurora,os-fw-version"), b"27.2\0").unwrap();
+        assert!(read().is_none());
+        fs::write(
+            dir.join("apfs-preboot-uuid"),
+            format!("{}\0", group.to_lowercase()),
+        )
+        .unwrap();
+        assert!(chosen_at(&dir, other).is_none());
+        fs::write(dir.join("aura-stage1-version"), "v1.0.0b23").unwrap();
+        let expected = vec![
+            ("os-fw-version", "27.2".to_string()),
+            ("aura-stage1-version", "v1.0.0b23".to_string()),
+        ];
+        for prefix in ["aurora,", "asahi,", ""] {
+            let path = dir.join(format!("{prefix}os-fw-version"));
+            fs::write(&path, b"27.2\0").unwrap();
+            assert_eq!(read().unwrap(), expected);
+            fs::remove_file(path).unwrap();
+        }
+        fs::write(dir.join("aurora,os-fw-version"), "27.2").unwrap();
+        fs::write(dir.join("asahi,os-fw-version"), "27.3").unwrap();
+        assert_eq!(read(), Some(Vec::new()));
+        fs::write(dir.join("asahi,os-fw-version"), "27.2").unwrap();
+        assert_eq!(read().unwrap(), expected);
+        fs::write(dir.join("aurora,aura-stage1-version"), "v1.0.0b24").unwrap();
+        assert_eq!(read(), Some(Vec::new()));
+        assert!(chosen_at(&dir, other).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn startup_group_is_the_last_field() {

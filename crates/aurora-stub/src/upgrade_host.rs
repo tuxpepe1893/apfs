@@ -47,17 +47,33 @@ fn default_ipsw(compatible: &[u8]) -> Result<&'static str> {
     };
     let table = crate::qualify::QualificationTable::builtin()?;
     let version = crate::qualify::DEFAULT_TARGET_FIRMWARE;
-    let mut rows = table
-        .rows
-        .iter()
-        .filter(|row| row.soc == soc && row.board == board && row.firmware == version);
+    let eval = os_qualification(&table, &soc, &board, version)?;
+    let Some(build) = eval.matched_build else {
+        refuse!("no matching restore build for {board} ({soc})");
+    };
+    let Some((_, url)) = RESTORE_IMAGES.iter().find(|(id, _)| *id == build) else {
+        refuse!("no restore image URL for build {build}");
+    };
+    Ok(url)
+}
+
+/// Select the same unique OS build for automatic media and status reports.
+/// The OS qualification table says nothing about the running system firmware.
+pub(crate) fn os_qualification(
+    table: &crate::qualify::QualificationTable,
+    soc: &str,
+    board: &str,
+    version: &str,
+) -> Result<crate::qualify::Evaluation> {
+    let mut rows = table.rows.iter().filter(|row| {
+        row.soc.eq_ignore_ascii_case(soc)
+            && row.board.eq_ignore_ascii_case(board)
+            && row.firmware == version
+    });
     let (Some(row), None) = (rows.next(), rows.next()) else {
         refuse!("no unique macOS {version} restore build for {board} ({soc})");
     };
-    let Some((_, url)) = RESTORE_IMAGES.iter().find(|(build, _)| *build == row.build) else {
-        refuse!("no restore image URL for build {}", row.build);
-    };
-    Ok(url)
+    Ok(table.evaluate(soc, board, version, Some(&row.build)))
 }
 
 #[derive(Debug)]
@@ -397,6 +413,16 @@ fn discover() -> Result<Target> {
     Ok(target)
 }
 
+/// Check the full upgrade's system firmware floor without opening a writer.
+pub(super) fn check_running_sysfw() -> Result<()> {
+    let target = discover().map_err(|e| {
+        Error::Refused(format!(
+            "Cannot identify the booted stub and iSCPreboot ({e})"
+        ))
+    })?;
+    upgrade_stub::UpgradeSfr::read(&target.isc, false, offer::OFFERED_FIRMWARE).map(|_| ())
+}
+
 /// Read-only look at the booted stub for `offer`: would `upgrade-aura` accept
 /// the Stage 1 that is installed now?
 pub fn check_running_stage1() -> Result<Stage1Check> {
@@ -669,6 +695,23 @@ mod tests {
         for dt in ["", "apple,j516s", "apple,t6030", "apple,j516s\0apple,t6050"] {
             assert!(default_ipsw(dt.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn os_qualification_requires_one_exact_restore_build() {
+        let mut table = crate::qualify::QualificationTable::builtin().unwrap();
+        let row = table.rows[0].clone();
+        let check = |table: &crate::qualify::QualificationTable| {
+            os_qualification(table, &row.soc, &row.board, &row.firmware)
+        };
+        let eval = check(&table).unwrap();
+        assert_eq!(eval.matched_build.as_deref(), Some(row.build.as_str()));
+        assert_eq!(eval.build, eval.matched_build);
+        assert!(os_qualification(&table, &row.soc, "missing", &row.firmware).is_err());
+        let mut other = row.clone();
+        other.build.push('X');
+        table.rows.push(other);
+        assert!(check(&table).is_err());
     }
 
     #[test]

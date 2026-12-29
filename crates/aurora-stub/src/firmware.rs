@@ -664,16 +664,14 @@ pub(crate) fn parse_iboot_version(s: &str) -> Option<Vec<u32>> {
     parse_version_parts(ver)
 }
 
-fn read_chosen_string(prop: &str) -> Option<String> {
-    std::fs::read(format!("/proc/device-tree/chosen/{prop}"))
-        .ok()
-        .map(|b| {
-            String::from_utf8_lossy(&b)
-                .trim_end_matches('\0')
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
+const CHOSEN: &str = "/proc/device-tree/chosen";
+
+/// Resolve the same Aura, Asahi and bare properties as sysfw preflight.
+fn chosen_firmware(dir: &Path) -> Result<crate::sysfw::Facts> {
+    let mut facts = crate::sysfw::Facts::default();
+    crate::sysfw::read_chosen(&mut facts, dir);
+    facts.require_complete_inputs()?;
+    Ok(facts)
 }
 
 /// Read the system firmware version strictly from `isc` (`SFR/current/SystemVersion.plist`).
@@ -692,14 +690,14 @@ pub(crate) fn system_firmware_from_isc_only(isc: &Path) -> Result<Option<String>
     Ok(None)
 }
 
-/// Read the system firmware version from `/proc/device-tree/chosen/asahi,system-fw-version`.
+/// Read the running system firmware version when the boot properties agree.
 pub(crate) fn system_firmware_from_chosen() -> Option<String> {
-    read_chosen_string("asahi,system-fw-version")
+    chosen_firmware(Path::new(CHOSEN)).ok()?.chosen_system_fw
 }
 
-/// Read the Stage 1 system iBoot version from `/proc/device-tree/chosen/asahi,iboot1-version`.
+/// Read the running iBoot1 version when the boot properties agree.
 pub(crate) fn system_iboot_from_chosen() -> Option<String> {
-    read_chosen_string("asahi,iboot1-version")
+    chosen_firmware(Path::new(CHOSEN)).ok()?.chosen_iboot1
 }
 
 /// Read the system firmware version from `isc` (an iSCPreboot partition or
@@ -711,7 +709,7 @@ pub(crate) fn system_firmware_from_isc(isc: Option<&Path>) -> Result<Option<Stri
     {
         return Ok(Some(v));
     }
-    Ok(system_firmware_from_chosen())
+    Ok(chosen_firmware(Path::new(CHOSEN))?.chosen_system_fw)
 }
 
 /// The system firmware version (what macOS last installed), from iSCPreboot
@@ -1175,16 +1173,56 @@ fn require_live_floor(
     Ok(())
 }
 
+fn check_chosen_floor(dir: &Path, target: &str, target_iboot: Option<&str>) -> Result<()> {
+    let facts = chosen_firmware(dir)?;
+    require_live_floor(
+        target,
+        target_iboot,
+        facts.chosen_system_fw.as_deref(),
+        facts.chosen_iboot1.as_deref(),
+    )
+}
+
 fn check_live_plan(s: &Session, plan: &Plan) -> Result<()> {
     if !s.is_image {
-        require_live_floor(
+        check_chosen_floor(
+            Path::new(CHOSEN),
             &plan.release.version,
             plan.target_iboot.as_deref(),
-            system_firmware_from_chosen().as_deref(),
-            system_iboot_from_chosen().as_deref(),
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn sysfw_media_floor_accepts_consistent_boot_aliases_only() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("aurora-media-chosen-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let check = || check_chosen_floor(&dir, "27.2", Some("mBoot-20457.80.1"));
+    assert!(check().is_err());
+    for prefix in ["aurora,", "asahi,", ""] {
+        let fw = dir.join(format!("{prefix}system-fw-version"));
+        let boot = dir.join(format!("{prefix}iboot1-version"));
+        fs::write(&fw, b"27.2\0").unwrap();
+        fs::write(&boot, b"mBoot-20457.41.3\0").unwrap();
+        assert!(check().is_err());
+        fs::write(&boot, b"mBoot-20457.80.1\0").unwrap();
+        check().unwrap();
+        fs::remove_file(fw).unwrap();
+        fs::remove_file(boot).unwrap();
+    }
+    fs::write(dir.join("aurora,system-fw-version"), "27.2").unwrap();
+    fs::write(dir.join("asahi,system-fw-version"), "27.2").unwrap();
+    fs::write(dir.join("iboot1-version"), "mBoot-20457.80.1").unwrap();
+    check().unwrap();
+    // Both candidates meet the minimum individually, but disagree.
+    fs::write(dir.join("asahi,system-fw-version"), "27.3").unwrap();
+    assert!(check().is_err());
+    fs::write(dir.join("asahi,system-fw-version"), "27.2").unwrap();
+    fs::write(dir.join("aurora,iboot1-version"), "mBoot-20457.81.1").unwrap();
+    assert!(check().is_err());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

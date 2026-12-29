@@ -75,6 +75,10 @@ mod stub;
 mod stub_relocate;
 mod system;
 mod sysfw;
+mod sysfw_cache;
+mod sysfw_catalog;
+mod sysfw_cli;
+mod sysfw_health;
 mod sysfw_stage;
 mod tss;
 mod upgrade_host;
@@ -92,7 +96,7 @@ const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
        aurora-stub upgrade-stub|upgrade-aura [--dry-run] [options]
        aurora-stub offer [--status] [--quiet] [--defer | --defer-days <N> | --clear-defer]
-       aurora-stub sysfw status|plan|stage [--isc <path>] [options]
+       aurora-stub sysfw <action> [--isc <path>] [--json] [options]
 
 commands:
   create            create a new stub container from nothing (format + personalize + populate)
@@ -162,6 +166,26 @@ commands:
       --personalize            have Apple's signing server personalize the new
                                firmware for this Mac, from Linux (needs --isc)
   rollback          undo every step of the update in progress
+  sysfw list        list Apple restore builds for --product <MacBookAir10,1>,
+                    --board-id and --chip-id, ADT, or iSCPreboot
+  sysfw check       compare against the installed release or --current <version>
+  sysfw download    verify and cache a strictly newer IPSW in --cache-dir <dir>
+      --catalog <xml>          saved Apple restore catalog instead of live discovery
+      --target <version>       exact catalog version for check or download
+      --build <id>             exact build (required when ambiguous)
+      --sha256 <hex>           optional independent IPSW digest pin
+      --offline                disable network. Discovery needs --catalog and
+                               download also needs a complete, verified cache entry
+  sysfw upgrade     report readiness only. Live installation is disabled (exit 6)
+      --dry-run --ipsw <file>  check local payloads against this Mac's --isc
+      --target <v> --build <b> require this exact release for the candidate
+  sysfw verify      check --target <version> --build <build> against SFR and boot
+                    evidence, or recheck a rehearsal with --bundle <directory>
+      --expected-iboot <text>  require the exact running iBoot1 version
+  sysfw history     report current/fallback/proposed records or a saved --bundle
+  sysfw recover     check an offline --bundle and report safe next steps, read only
+      --fixture-root <dir>     use snapshot proc and sys trees, never host defaults
+      --json                   one machine-readable result for any sysfw action
   sysfw status      report the Mac's system firmware (iSCPreboot SFR record,
                     /chosen versions, ADT boot-firmware storage backend, NOR/ANS
                     EAN inventory) against a target macOS; reads only; exit 3
@@ -179,30 +203,28 @@ commands:
       --disk <path>            the whole internal disk (or a GPT image), read
                                only: is there a recoveryOS container? dfu-update
                                refuses a disk without one
-      --adt <path>             Apple Device Tree binary (default
-                               /sys/firmware/apple/adt when present)
+      --adt <path>             offline Apple Device Tree binary. Live inventory
+                               prefers sysfs, then read-only phram if available
       --ean <file>             offline EAN (0x0d) regular-file image (read only)
   sysfw stage       verify an IPSW/OTA Update identity and stage system firmware
                     artifacts for offline/fixture proofs (refuses live writes)
       --ipsw <file|https URL>  matching IPSW or SFR OTA archive (required)
-      --isc <path>             iSCPreboot partition or APFS image (read only)
-      --disk <path>            whole disk or GPT image (checks RecoveryOSContainer)
+      --isc <path>             iSCPreboot APFS image (regular file, read only)
+      --disk <path>            GPT image (checks RecoveryOSContainer)
       --adt <path>             Apple Device Tree binary (selects NOR vs PCIe NAND)
       --ean <file>             offline EAN (0x0d) image for A/B slot planning
       --target <version>       target macOS floor (default 27.2)
+      --current <version>      additional downgrade check, never proof of boot
       --device-class <class>   offline BuildManifest DeviceClass (when --isc absent)
       --board-id <hex>         offline BuildManifest ApBoardID (with --chip-id)
       --chip-id <hex>          offline BuildManifest ApChipID (with --board-id)
       --apticket <file>        pre-fetched personalized SFR IM4M (enables IMG4 stitching)
       --allow-same-version     allow staging a same-version reapply
       --dry-run                verify inputs and print the staging plan (default)
-      --output <dir>           write verified staged bundle + stage-plan.json
-      --stage-isc-image <file> stage SFR/proposed/ into an APFS image fixture
-                               (refuses block devices)
-      --stage-ean-image <file> stage inactive EAN slot into a regular-file EAN
-                               fixture (refuses block devices)
-      --swap-ean               with --stage-ean-image, perform the atomic
-                               ifw1/ifw2 directory key swap
+      --output <dir>           publish a verified bundle in a new directory
+      --stage-isc-image <file> stage SFR/proposed on a copy of --isc in --output
+      --stage-ean-image <file> stage the inactive slot on a copy of --ean
+      --swap-ean               swap IFW slot keys on the staged copy if needed
   policy            create the stub's first LocalPolicy from Linux, through the
                     Secure Enclave (/dev/sep-pnon); needs --isc
       --phase plan|txn|write|commit  how far to go (default plan; past plan
@@ -248,6 +270,7 @@ commands:
                     single Recovery visit, --two-trip fallback)
       --target <name|VG UUID>  upgrade-stub only, select a different stub on this disk
       Without --target both commands use the stub that booted Linux.
+      Both require settled SFR records and consistent live boot evidence.
       --dry-run                preview without staging
       --device <stub>          explicit device mode requires --commit for writes
       --status | --rollback | --verify | --finalize
@@ -374,6 +397,16 @@ struct Args {
     save_ticket: Option<PathBuf>,
     password_fd: Option<String>,
     sysfw_action: Option<String>,
+    json: bool,
+    offline: bool,
+    catalog: Option<PathBuf>,
+    product: Option<String>,
+    cache_dir: Option<PathBuf>,
+    sha256: Option<String>,
+    current: Option<String>,
+    fixture_root: Option<PathBuf>,
+    bundle: Option<PathBuf>,
+    expected_iboot: Option<String>,
     target: Option<String>,
     route: Option<String>,
     disk: Option<PathBuf>,
@@ -448,8 +481,13 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     };
     if a.command == "sysfw" {
         match argv.next().as_deref() {
-            Some(act @ ("status" | "plan" | "stage")) => a.sysfw_action = Some(act.into()),
-            _ => return Err(usage("sysfw needs status, plan or stage".into())),
+            Some(act) if sysfw_cli::ACTIONS.contains(&act) => a.sysfw_action = Some(act.into()),
+            _ => {
+                return Err(usage(format!(
+                    "sysfw needs one of {}",
+                    sysfw_cli::ACTIONS.join(", ")
+                )));
+            }
         }
     }
     let command = a.command.clone();
@@ -471,24 +509,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--channel-file",
             "--state-dir",
         ],
-        "sysfw" => &[
-            "--target",
-            "--route",
-            "--ipsw",
-            "--disk",
-            "--adt",
-            "--ean",
-            "--device-class",
-            "--board-id",
-            "--chip-id",
-            "--apticket",
-            "--allow-same-version",
-            "--dry-run",
-            "--output",
-            "--stage-isc-image",
-            "--stage-ean-image",
-            "--swap-ean",
-        ],
+        "sysfw" => sysfw_cli::options(a.sysfw_action.as_deref().unwrap()),
         "create" => &[
             "--ipsw",
             "--basesystem",
@@ -667,6 +688,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         if matches!(
             flag.as_str(),
             "--commit"
+                | "--json"
+                | "--offline"
                 | "--force"
                 | "--no-personalize"
                 | "--dry-run"
@@ -705,6 +728,17 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 return Err(usage(format!("{flag} takes no value")));
             }
             let mode = match flag.as_str() {
+                "--json" | "--offline" => {
+                    let field = if flag == "--json" {
+                        &mut a.json
+                    } else {
+                        &mut a.offline
+                    };
+                    if std::mem::replace(field, true) {
+                        return Err(usage(format!("{flag} given twice")));
+                    }
+                    continue;
+                }
                 "--commit" => {
                     if std::mem::replace(&mut a.commit, true) {
                         return Err(usage("--commit given twice".into()));
@@ -897,7 +931,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 .next()
                 .ok_or_else(|| usage(format!("{flag} needs a value")))?,
         };
+        if command == "sysfw" && (value.is_empty() || value.starts_with("--")) {
+            return Err(usage(format!("{flag} needs a value")));
+        }
         let slot = match flag.as_str() {
+            "--catalog" => a.catalog.replace(value.into()).map(drop),
+            "--product" => a.product.replace(value).map(drop),
+            "--cache-dir" => a.cache_dir.replace(value.into()).map(drop),
+            "--sha256" => a.sha256.replace(value).map(drop),
+            "--current" => a.current.replace(value).map(drop),
+            "--fixture-root" => a.fixture_root.replace(value.into()).map(drop),
+            "--bundle" => a.bundle.replace(value.into()).map(drop),
+            "--expected-iboot" => a.expected_iboot.replace(value).map(drop),
             "--device" => a.device.replace(value.into()).map(drop),
             "--container-uuid" => a.container.replace(value).map(drop),
             "--replace-container" => a.replace_container.replace(value).map(drop),
@@ -1228,80 +1273,7 @@ fn run(mut a: Args) -> Result<(), Error> {
         });
     }
     if a.command == "sysfw" {
-        if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
-            return Err(usage(
-                "sysfw refuses --device, --container-uuid, --journal and --commit (live writes are disabled)",
-            ));
-        }
-        let action = a.sysfw_action.as_deref().unwrap_or_default();
-        let stage_only = a.device_class.is_some()
-            || a.board_id.is_some()
-            || a.chip_id.is_some()
-            || a.apticket.is_some()
-            || a.allow_same_version
-            || a.output.is_some()
-            || a.stage_isc_image.is_some()
-            || a.stage_ean_image.is_some()
-            || a.swap_ean
-            || a.mode.is_some();
-        if action != "stage" && stage_only {
-            return Err(usage(
-                "--device-class, --board-id, --chip-id, --apticket, --allow-same-version, --dry-run, --output, --stage-isc-image, --stage-ean-image and --swap-ean belong to sysfw stage",
-            ));
-        }
-        if action == "status" && (a.route.is_some() || a.ipsw.is_some()) {
-            return Err(usage("--route and --ipsw belong to sysfw plan/stage"));
-        }
-        if action == "stage" {
-            if a.route.is_some() {
-                return Err(usage("--route belongs to sysfw plan, not sysfw stage"));
-            }
-            if a.swap_ean && a.stage_ean_image.is_none() {
-                return Err(usage("--swap-ean requires --stage-ean-image"));
-            }
-            let Some(ipsw) = a.ipsw else {
-                return Err(usage("sysfw stage requires --ipsw <file|https URL>"));
-            };
-            let verdict = sysfw_stage::run(&sysfw_stage::StageArgs {
-                isc: a.isc,
-                disk: a.disk,
-                adt: a.adt,
-                ean: a.ean,
-                target: a.target,
-                ipsw,
-                device_class: a.device_class,
-                board_id: a.board_id,
-                chip_id: a.chip_id,
-                apticket: a.apticket,
-                allow_same_version: a.allow_same_version,
-                output: a.output,
-                stage_isc_image: a.stage_isc_image,
-                stage_ean_image: a.stage_ean_image,
-                swap_ean: a.swap_ean,
-            })?;
-            return Err(Error::Exit(match verdict {
-                sysfw::Verdict::Meets => 0,
-                sysfw::Verdict::Below => sysfw::EXIT_BELOW,
-                sysfw::Verdict::Unknown => sysfw::EXIT_UNKNOWN,
-                sysfw::Verdict::Inconsistent => sysfw::EXIT_INCONSISTENT,
-            }));
-        }
-        let verdict = sysfw::run(&sysfw::Args {
-            action: a.sysfw_action.unwrap_or_default(),
-            isc: a.isc,
-            target: a.target,
-            route: a.route,
-            ipsw: a.ipsw,
-            disk: a.disk,
-            adt: a.adt,
-            ean: a.ean,
-        })?;
-        return Err(Error::Exit(match verdict {
-            sysfw::Verdict::Meets => 0,
-            sysfw::Verdict::Below => sysfw::EXIT_BELOW,
-            sysfw::Verdict::Unknown => sysfw::EXIT_UNKNOWN,
-            sysfw::Verdict::Inconsistent => sysfw::EXIT_INCONSISTENT,
-        }));
+        return Err(Error::Exit(sysfw_cli::run(a)?));
     }
     let Some(device) = a.device.clone() else {
         return Err(usage("name the stub with --device"));
@@ -1920,9 +1892,12 @@ fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    let sysfw_json = std::env::args().nth(1).as_deref() == Some("sysfw")
+        && std::env::args().skip(2).any(|arg| arg == "--json");
     match parse(std::env::args().skip(1)).and_then(run) {
         Ok(()) | Err(Error::Exit(0)) => ExitCode::SUCCESS,
         Err(Error::Exit(code)) => ExitCode::from(code),
+        Err(e) if sysfw_json => ExitCode::from(sysfw_cli::report_error(e)),
         Err(Error::Usage(text)) => {
             eprintln!("{text}");
             ExitCode::from(2)
@@ -2308,7 +2283,6 @@ mod tests {
             "--chip-id=0x8140",
             "--apticket=/tmp/ticket.im4m",
             "--allow-same-version",
-            "--dry-run",
             "--output=/tmp/out",
             "--stage-isc-image=/tmp/isc.img",
             "--stage-ean-image=/tmp/ean.img",
@@ -2319,18 +2293,44 @@ mod tests {
         assert!(parsed.allow_same_version);
         assert!(parsed.swap_ean);
 
+        // No path lookup or network access is allowed before rejecting these conflicts.
+        for flag in [
+            "--output=out",
+            "--stage-isc-image=isc",
+            "--stage-ean-image=ean",
+            "--swap-ean",
+        ] {
+            let a = parse_args(&["sysfw", "stage", "--ipsw=missing", "--dry-run", flag]).unwrap();
+            assert!(matches!(run(a), Err(Error::Usage(s)) if s.contains("--dry-run cannot write")));
+        }
+
         // Live write flags (--commit, --device) are refused on sysfw stage.
         for bad in [
             vec!["sysfw", "stage", "--ipsw=/tmp/test.ipsw", "--commit"],
-            vec!["sysfw", "stage", "--ipsw=/tmp/test.ipsw", "--device=/dev/nvme0n1p1"],
-            vec!["sysfw", "stage", "--ipsw=/tmp/test.ipsw", "--route=linux-native"],
+            vec![
+                "sysfw",
+                "stage",
+                "--ipsw=/tmp/test.ipsw",
+                "--device=/dev/nvme0n1p1",
+            ],
+            vec![
+                "sysfw",
+                "stage",
+                "--ipsw=/tmp/test.ipsw",
+                "--route=linux-native",
+            ],
             vec!["sysfw", "stage", "--ipsw=/tmp/test.ipsw", "--swap-ean"],
             vec!["sysfw", "stage", "--dry-run"],
             vec!["sysfw", "status", "--output=/tmp/out"],
             vec!["sysfw", "plan", "--stage-isc-image=/tmp/isc.img"],
         ] {
-            let a = parse_args(&bad).unwrap();
-            assert!(run(a).is_err(), "expected refusal for {bad:?}");
+            assert!(
+                matches!(
+                    parse_args(&bad).and_then(run),
+                    Err(Error::Usage(_) | Error::Refused(_))
+                ),
+                "expected refusal for {bad:?}"
+            );
         }
     }
 }

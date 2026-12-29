@@ -29,6 +29,8 @@ const DEFAULT_CHANNEL_FILE: &str = "/etc/aurora/channel";
 const DEFAULT_SYSTEM_STATE_DIR: &str = "/var/lib/aurora-stub";
 const DEFAULT_ESP_DIR: &str = "/boot/efi";
 const DEFER_FILENAME: &str = "offer-deferred";
+const SYSFW_GUIDANCE: &str =
+    "Run `sudo aurora-stub sysfw status` with `--isc` pointing to the iSCPreboot partition.";
 
 #[derive(Clone, Debug, Default)]
 pub struct Args {
@@ -58,6 +60,12 @@ pub enum Stage1Check {
 /// The same check `upgrade-aura` makes before it stages anything.
 pub fn check_stage1(s: &Session) -> Result<Stage1Check> {
     let sys = SystemState::read(&s.stub)?;
+    if s.isc.is_some() {
+        let installed = firmware::installed_release(&s.stub)?;
+        if let Err(e) = crate::upgrade_stub::UpgradeSfr::stage1(s, &installed.version) {
+            return Ok(Stage1Check::Refused(e.to_string()));
+        }
+    }
     let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
         return Ok(Stage1Check::Refused("no active boot directory".into()));
     };
@@ -115,9 +123,28 @@ pub struct Report {
     pub layout: &'static str,
     pub defer_until: Option<u64>,
     pub stage1_check: Stage1Check,
+    sysfw_reason: Option<String>,
 }
 
 impl Report {
+    /// Only a privileged offer with live boot properties can check iSCPreboot.
+    fn check_full_sysfw(&mut self, args: &Args, root: bool, check: impl FnOnce() -> Result<()>) {
+        if root
+            && args.chosen_dir.is_none()
+            && matches!(
+                self.state,
+                OfferState::AvailableFull | OfferState::BlockedSysfw
+            )
+            && let Err(e) = check()
+        {
+            self.state = OfferState::BlockedSysfw;
+            self.sysfw_reason = Some(match e {
+                Error::Refused(reason) => reason,
+                other => other.to_string(),
+            });
+        }
+    }
+
     /// Never offer `upgrade-aura` where it would refuse.
     fn apply_stage1_check(&mut self, check: Stage1Check) {
         if self.state == OfferState::AvailableStage1Only
@@ -345,6 +372,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             layout,
             defer_until: None,
             stage1_check: Stage1Check::NotChecked,
+            sysfw_reason: None,
         };
     }
 
@@ -369,6 +397,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             layout,
             defer_until: None,
             stage1_check: Stage1Check::NotChecked,
+            sysfw_reason: None,
         };
     }
 
@@ -388,6 +417,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             layout,
             defer_until,
             stage1_check: Stage1Check::NotChecked,
+            sysfw_reason: None,
         };
     }
 
@@ -407,6 +437,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             layout,
             defer_until: None,
             stage1_check: Stage1Check::NotChecked,
+            sysfw_reason: None,
         };
     }
 
@@ -429,6 +460,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
         layout,
         defer_until: None,
         stage1_check: Stage1Check::NotChecked,
+        sysfw_reason: None,
     }
 }
 
@@ -469,9 +501,19 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
                 format!("deferred-until: {until}")
             });
         }
+        if let Some(reason) = &r.sysfw_reason {
+            lines.push(format!("system-fw-blocked: {reason}"));
+            lines.push(format!("next: {SYSFW_GUIDANCE}"));
+        }
         return Some(lines.join("\n"));
     }
 
+    if let Some(reason) = &r.sysfw_reason {
+        return Some(format!(
+            "Aurora Linux boot upgrade is blocked by system firmware.\n{reason}\n{SYSFW_GUIDANCE}\n\
+             Defer this reminder with `aurora-stub offer --defer`."
+        ));
+    }
     let vflag = version_flag(&r.channel);
     match r.state {
         OfferState::Unsupported | OfferState::UpToDate | OfferState::Deferred => None,
@@ -639,11 +681,12 @@ pub fn run(args: &Args) -> Result<()> {
     }
 
     let mut report = evaluate(args, now);
-    // Overridden inputs do not describe the running Mac. If the stub cannot be
-    // read, the offer stays: upgrade-aura makes the same check itself.
+    let root = unsafe { libc::geteuid() } == 0;
+    report.check_full_sysfw(args, root, upgrade_host::check_running_sysfw);
+    // Stage 1 pairing remains advisory when the stub cannot be read.
     if report.state == OfferState::AvailableStage1Only
         && args.chosen_dir.is_none()
-        && unsafe { libc::geteuid() } == 0
+        && root
         && let Ok(check) = upgrade_host::check_running_stage1()
     {
         report.apply_stage1_check(check);
@@ -736,6 +779,66 @@ mod tests {
         assert!(text.contains("v1.0.0b23"), "{text}");
         assert!(text.contains("Nothing runs automatically"), "{text}");
         assert!(!text.to_ascii_lowercase().contains("convert"), "{text}");
+    }
+
+    #[test]
+    fn sysfw_full_offer_checks_only_privileged_live_reminders() {
+        let tmp = Tmp::new("full-sysfw");
+        let chosen = tmp.0.join("chosen");
+        write_chosen(
+            &chosen,
+            &[("os-fw-version", "13.5"), ("system-fw-version", "27.2")],
+        );
+        let snapshot = Args {
+            chosen_dir: Some(chosen),
+            esp: Some(tmp.0.join("esp")),
+            channel_file: Some(tmp.0.join("channel")),
+            state_dir: Some(tmp.0.join("state")),
+            ..Default::default()
+        };
+        let live = Args::default();
+        let mut offer = evaluate(&snapshot, 1_800_000_000);
+        assert_eq!(offer.state, OfferState::AvailableFull);
+        offer.check_full_sysfw(&snapshot, true, || panic!("snapshot inspected host"));
+        offer.check_full_sysfw(&live, false, || panic!("unprivileged check"));
+        offer.check_full_sysfw(&live, true, || Ok(()));
+        assert!(
+            format_offer(&offer, false)
+                .unwrap()
+                .contains("upgrade-stub")
+        );
+        for state in [
+            OfferState::AvailableStage1Only,
+            OfferState::AvailableStage2Only,
+            OfferState::Deferred,
+            OfferState::Unsupported,
+            OfferState::UpToDate,
+        ] {
+            let mut other = offer.clone();
+            other.state = state;
+            other.check_full_sysfw(&live, true, || panic!("unexpected check for {state:?}"));
+        }
+        for reason in [
+            "SFR/proposed",
+            "inconsistent iBoot1",
+            "unreadable iSCPreboot",
+        ] {
+            for state in [OfferState::AvailableFull, OfferState::BlockedSysfw] {
+                let mut blocked = offer.clone();
+                blocked.state = state;
+                blocked.check_full_sysfw(&live, true, || Err(Error::Refused(reason.into())));
+                assert_eq!(blocked.state, OfferState::BlockedSysfw);
+                assert_eq!(blocked.stage1_check, Stage1Check::NotChecked);
+                for status in [false, true] {
+                    let text = format_offer(&blocked, status).unwrap();
+                    assert!(
+                        text.contains(reason) && text.contains("sysfw status"),
+                        "{text}"
+                    );
+                    assert!(!text.contains("upgrade-stub") && !text.contains("upgrade-aura"));
+                }
+            }
+        }
     }
 
     #[test]

@@ -91,6 +91,11 @@ fn next(input: &[u8]) -> Result<(Tlv<'_>, &[u8]), Error> {
 fn children(mut value: &[u8]) -> Result<Vec<Tlv<'_>>, Error> {
     let mut out = Vec::new();
     while !value.is_empty() {
+        // Large payload bytes belong to one octet string. Bound the number
+        // of adjacent DER fields before allocating a Tlv for each one.
+        if out.len() >= 4096 {
+            return Err(malformed("too many Image4 fields"));
+        }
         let (tlv, rest) = next(value)?;
         out.push(tlv);
         value = rest;
@@ -365,18 +370,28 @@ impl Manifest {
             .filter(|t| t.class == UNIVERSAL && t.tag == SET)
             .ok_or_else(|| malformed("IM4M has no body"))?;
         let mut manifest = Self::default();
+        let mut saw_body = false;
+        let mut saw_properties = false;
         for entry in children(set.value)? {
             let (name, body) = private_entry(&entry)?;
             if name != "MANB" {
                 continue;
             }
+            if saw_body {
+                return Err(malformed("duplicate MANB"));
+            }
+            saw_body = true;
             for object in children(body?.value)? {
                 let (tag, body) = private_entry(&object)?;
                 let properties = properties(body?.value)?;
                 if tag == "MANP" {
+                    if saw_properties {
+                        return Err(malformed("duplicate MANP"));
+                    }
+                    saw_properties = true;
                     manifest.properties = properties;
-                } else {
-                    manifest.objects.insert(tag, properties);
+                } else if manifest.objects.insert(tag, properties).is_some() {
+                    return Err(malformed("duplicate IM4M object tag"));
                 }
             }
         }
@@ -408,6 +423,9 @@ fn private_entry<'a>(tlv: &Tlv<'a>) -> Result<(String, Result<Tlv<'a>, Error>), 
     let body = items
         .next()
         .ok_or_else(|| malformed("manifest entry has no value"));
+    if items.next().is_some() {
+        return Err(malformed("manifest entry has multiple values"));
+    }
     Ok((name, body))
 }
 
@@ -416,21 +434,36 @@ fn properties(set: &[u8]) -> Result<Properties, Error> {
     for entry in children(set)? {
         let (name, value) = private_entry(&entry)?;
         let value = value?;
+        if name == "DGST"
+            && (value.class != UNIVERSAL || value.constructed || value.tag != OCTET_STRING)
+        {
+            return Err(malformed("DGST is not an octet string"));
+        }
         let value = match (value.class, value.tag) {
             (UNIVERSAL, INTEGER) => {
                 let digits = value.value;
+                if digits.is_empty() || value.constructed {
+                    return Err(malformed("invalid manifest integer"));
+                }
                 if digits.len() > 9 || (digits.len() == 9 && digits[0] != 0) {
                     return Err(malformed("manifest integer too large"));
                 }
                 Value::Int(digits.iter().fold(0, |acc, &b| acc << 8 | u64::from(b)))
             }
-            (UNIVERSAL, BOOLEAN) => Value::Bool(value.value.first().is_some_and(|&b| b != 0)),
+            (UNIVERSAL, BOOLEAN) => {
+                if value.constructed || value.value.len() != 1 {
+                    return Err(malformed("invalid manifest boolean"));
+                }
+                Value::Bool(value.value[0] != 0)
+            }
             (UNIVERSAL, IA5_STRING | UTF8_STRING) => {
                 Value::Text(String::from_utf8_lossy(value.value).into_owned())
             }
             _ => Value::Bytes(value.value.to_vec()),
         };
-        out.insert(name, value);
+        if out.insert(name, value).is_some() {
+            return Err(malformed("duplicate IM4M property"));
+        }
     }
     Ok(out)
 }
@@ -559,6 +592,42 @@ pub(crate) mod tests {
         let img = Img4::parse(&bundle).unwrap();
         assert_eq!(img.im4m, &manifest[..]);
         assert_eq!(img.im4p.raw, &payload[..]);
+    }
+
+    #[test]
+    fn refuses_duplicate_manifest_fields_even_when_the_first_set_is_empty() {
+        let ticket = |entries: &[Vec<u8>]| seq(&[ia5s(b"IM4M"), int(0), set(entries)]);
+        let manb = |items: &[Vec<u8>]| property(b"MANB", set(items));
+        let manp = property(b"MANP", set(&[]));
+        let duplicate_entries = [
+            ticket(&[manb(&[]), manb(&[])]),
+            ticket(&[manb(&[manp.clone(), manp])]),
+            im4m(&[(b"ECID", int(1)), (b"ECID", int(2))], &[]),
+            im4m(&[], &[(b"ibot", [1; 48]), (b"ibot", [2; 48])]),
+            ticket(&[manb(&[property(
+                b"ibot",
+                set(&[
+                    property(b"DGST", octets(&[1; 48])),
+                    property(b"DGST", octets(&[2; 48])),
+                ]),
+            )])]),
+            ticket(&[manb(&[private(
+                b"MANP",
+                seq(&[ia5s(b"MANP"), set(&[]), set(&[])]),
+            )])]),
+        ];
+        for bytes in duplicate_entries {
+            assert!(Manifest::parse(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_malformed_manifest_properties_and_excessive_fields() {
+        for value in [tlv(&[0x02], &[]), tlv(&[0x01], &[0, 1])] {
+            assert!(Manifest::parse(&im4m(&[(b"CHIP", value)], &[])).is_err());
+        }
+        assert!(Manifest::parse(&im4m(&[(b"DGST", tlv(&[0x05], &[0; 48]))], &[])).is_err());
+        assert!(children(&octets(&[]).repeat(4097)).is_err());
     }
 
     #[test]
