@@ -179,6 +179,17 @@ commands:
       --sha256 <hex>           optional independent IPSW digest pin
       --offline                disable network. Discovery needs --catalog and
                                download also needs a complete, verified cache entry
+  sysfw prepare     verify and stage the latest J313 Software Update on Linux
+                    as an ordinary user. Requires bash, python3, jq, util-linux
+                    and sudo -n for read-only device checks. No live writes.
+      --reference-ota          check the installed release from Software Update
+      --reference-ipsw <file>  use a local installed-release archive instead
+      --include-ramdisk        also verify the ramdisk, kernels and OS metadata
+      --inspect-archive        also compare the full IPSW (over 25 GB)
+      --cache-dir <dir>        private update cache location
+      --output <new dir>       reports and verified staging bundle
+      --offline --catalog <xml> use a saved catalog and cached updates only
+      --apticket <file>        verify an independently obtained candidate ticket
   sysfw upgrade     report readiness only. Live installation is disabled (exit 6)
       --dry-run --ipsw <file>  check local payloads against this Mac's --isc
       --reference-ipsw <file>  first verify this boot using the installed release
@@ -451,6 +462,8 @@ struct Args {
     inspect_nor: bool,
     inspect_recovery: bool,
     inspect_archive: bool,
+    include_ramdisk: bool,
+    reference_ota: bool,
     sysfw_selection: sysfw_stage::Selection,
     // upgrade-stub options
     upgrade_status: bool,
@@ -762,6 +775,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--inspect-nor"
                 | "--inspect-recovery"
                 | "--inspect-archive"
+                | "--reference-ota"
+                | "--include-ramdisk"
                 | "--swap-ean"
         ) {
             if inline.is_some() {
@@ -922,6 +937,17 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     } else {
                         Selection::Peripherals
                     };
+                    continue;
+                }
+                "--reference-ota" | "--include-ramdisk" => {
+                    let slot = if flag == "--reference-ota" {
+                        &mut a.reference_ota
+                    } else {
+                        &mut a.include_ramdisk
+                    };
+                    if std::mem::replace(slot, true) {
+                        return Err(usage(format!("{flag} given twice")));
+                    }
                     continue;
                 }
                 "--inspect-archive" => {
@@ -2385,6 +2411,33 @@ mod tests {
         ])
         .unwrap();
         assert!(sysfw_cli::run(a).is_err());
+    }
+
+    #[test]
+    fn sysfw_prepare_accepts_only_the_preparation_options() {
+        let a = parse_args(&[
+            "sysfw", "prepare", "--reference-ota", "--include-ramdisk",
+            "--cache-dir", "cache with spaces", "--output", "folder", "--json",
+        ]).unwrap();
+        assert!(a.reference_ota && a.include_ramdisk && a.json);
+        assert_eq!(a.cache_dir.as_deref(), Some(std::path::Path::new("cache with spaces")));
+        for flag in ["--reference-ota", "--include-ramdisk"] {
+            assert!(parse_args(&["sysfw", "prepare", flag, flag]).is_err());
+            for action in ["check", "stage", "verify", "upgrade", "download"] {
+                assert!(parse_args(&["sysfw", action, flag]).is_err());
+            }
+        }
+        for args in [
+            vec!["sysfw", "prepare", "--commit"],
+            vec!["sysfw", "prepare", "--poweroff"],
+            vec!["sysfw", "prepare", "--cli", "other"],
+            vec!["sysfw", "prepare", "--device", "x"],
+            vec!["sysfw", "prepare", "--tss-url", "https://example.invalid/"],
+        ] {
+            if let Ok(a) = parse_args(&args) {
+                assert!(matches!(sysfw_cli::run(a), Err(Error::Usage(_))));
+            }
+        }
     }
 
     #[test]

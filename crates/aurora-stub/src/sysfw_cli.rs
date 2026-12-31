@@ -3,6 +3,8 @@
 //! A checked artifact, a recorded release and installation authorization are
 //! separate outcomes. No sysfw action opens a live device for writing.
 
+mod prepare;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -15,8 +17,8 @@ use crate::sysfw_catalog::{self as catalog, Release};
 use crate::{qualify, sysfw_cache, sysfw_health, sysfw_stage as stage};
 
 pub const ACTIONS: &[&str] = &[
-    "status", "plan", "stage", "list", "check", "download", "upgrade", "verify", "recover",
-    "history",
+    "status", "plan", "stage", "list", "check", "download", "prepare", "upgrade", "verify",
+    "recover", "history",
 ];
 
 /// Correctly formed request for an operation whose prerequisites are not met.
@@ -25,6 +27,18 @@ type Object = BTreeMap<String, J>;
 
 pub fn options(action: &str) -> &'static [&'static str] {
     match action {
+        "prepare" => &[
+            "--reference-ota",
+            "--reference-ipsw",
+            "--include-ramdisk",
+            "--inspect-archive",
+            "--cache-dir",
+            "--output",
+            "--offline",
+            "--catalog",
+            "--apticket",
+            "--json",
+        ],
         "status" => &[
             "--inspect-nor",
             "--inspect-recovery",
@@ -742,6 +756,7 @@ pub fn run(a: Args) -> Result<u8> {
     match action {
         "list" | "check" | "download" => return discovery(action, &a),
         "stage" => return rehearsal(a),
+        "prepare" => return prepare::run(&a),
         _ => (),
     }
     if let Some(path) = &a.restore_ipsw

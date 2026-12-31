@@ -1,7 +1,7 @@
 # Inspecting and rehearsing Apple silicon system firmware updates from Linux
 
-`aurora-stub sysfw` inventories a Mac, finds restore images in Apple's catalog,
-verifies downloads, and rehearses preparation on private files. **Live firmware
+`aurora-stub sysfw` inventories a Mac, finds Apple Software Update and
+restore images, verifies downloads and stages firmware in private files. **Live firmware
 installation is disabled.** `sysfw upgrade` reports unmet requirements and
 exits 6. No `sysfw` action writes to physical firmware, requests a signing
 nonce, selects a startup disk, reboots, or initiates recovery.
@@ -13,7 +13,7 @@ system firmware and its own hardware qualification.
 
 ## Single-machine checks on an M1 MacBook Air
 
-On a J313AP running Linux, the [hardware preflight](../harness/hw/sysfw-preflight.sh)
+On a J313AP running Linux, `aurora-stub sysfw prepare`
 checks the installed firmware and stored recovery files, obtains an update,
 compares its Update identity against the installed payloads and verifies a
 private bundle of staged files. It uses no second computer or macOS.
@@ -24,8 +24,43 @@ Update options also require Python 3.10 or later with the standard library.
 
 ```sh
 cargo build --locked --release -p aurora-stub
-harness/hw/sysfw-preflight.sh --latest --ota --reference-ota
+target/release/aurora-stub sysfw prepare --reference-ota --json
 ```
+
+The executable includes the [workflow](../crates/aurora-stub/tools/sysfw-preflight.sh)
+and [download helper](../crates/aurora-stub/tools/sysfw_ota.py) at build
+time. You can run it outside the source tree. It uses the current executable
+for the device checks. The calling account handles downloads and publication.
+Only read-only inspections run under `sudo -n`. Do not run the whole command
+as root.
+
+`prepare` discovers the system container and chooses the latest release.
+It uses Software Update for the candidate. The optional `--reference-ota`
+also checks the installed build if Apple still lists it or it is in the cache.
+Add `--include-ramdisk` to check the update ramdisk and kernel. Add
+`--inspect-archive` to include those files and also compare the complete
+IPSW, which can exceed 25 GB. To repeat an earlier run entirely offline,
+use a saved restore catalog and the same cache and OTA options.
+
+```sh
+aurora-stub sysfw prepare --reference-ota --include-ramdisk \
+    --cache-dir "$CACHE" --offline --catalog "$CATALOG" --json
+```
+
+The private output directory contains `summary.json`. With `--json` the
+command prints the same document. A result of `prepared` and exit code 6
+mean that the bundle passed verification and installation remains blocked.
+`already_current` and exit code 0 mean that the installed version and build
+match the catalog. Neither result changes system firmware. A catalog that
+is older or has a different build of the same version returns 4. When no
+newer build exists, supplying a candidate ticket also returns 4. Use
+`--output NEW_DIRECTORY` to select where the results go.
+
+### Running the hardware harness directly
+
+The equivalent developer invocation is
+`harness/hw/sysfw-preflight.sh --latest --ota --reference-ota`. The
+harness also supports a full IPSW candidate without using Software Update.
 
 `--ota` fetches the firmware subset of a Mac Software Update for the
 candidate. `--reference-ota` does the same for the installed release and
@@ -67,7 +102,7 @@ rehearsal can still report inadequate power or incomplete SEP diagnostics.
 
 ### Firmware from Mac Software Update
 
-The [download helper](../harness/hw/sysfw_ota.py) runs unprivileged. It
+The download helper runs unprivileged. It
 uses the [Apple software update catalog used by Aurora](https://github.com/aurora-silicon/aurora-installer/blob/fa373389cf91b1846fe53fe4f4742e6ab2dede1b/tools/restore/aurora_restore.py#L66-L69)
 and requires a J313AP asset that declares SFR content for the exact version
 and build. The boot manifest must agree with the compressed preflight
@@ -416,14 +451,20 @@ peripheral reports, the effective Image4 types and the OS image digest
 from the OTA manifest. It never substitutes one source's restore files
 for the other's. The result appears under `archive_inspection.ota_comparison`.
 
-The hardware command can obtain both sources and the installed OTA
+The preparation command can obtain both sources and the installed OTA
 reference in the same run. The extra IPSW is large even with a populated
 OTA cache.
 
 ```sh
-harness/hw/sysfw-preflight.sh --latest --ota --reference-ota \
-    --include-ramdisk --inspect-archive
+aurora-stub sysfw prepare --reference-ota --inspect-archive --json
 ```
+
+On 26C91 the comparison covered all 65 Software Update entries and all
+74 restore entries. The 54 objects with payload digests comprised 51
+matching files, two separately verified restore variants and the decoded OS
+image. The four fileless entries remain outside that payload count.
+The 26B131 installed reference used its own OTA and ticket. Its OS digest
+remained a metadata-only check.
 
 This inspects the selected Update identity, including restore and OS assets
 which are outside the firmware proposal. It may contact Apple's public key
@@ -689,7 +730,7 @@ original inventory's version verdict, independently of `published`.
 For a J313AP running `linux-aurora 7.3.0.aurora24-1`, compare the installed
 `include/uapi/linux/apple-sep.h` and `apple_sep_attest.h` under
 `/usr/lib/modules/$(uname -r)/build` with the source commits below.
-Both headers were byte-identical across these four revisions and the
+Both headers were byte-identical across these revisions and the
 installed kernel at the time of this check.
 
 | Kernel source | Revision inspected |
@@ -697,9 +738,15 @@ installed kernel at the time of this check.
 | [Omarchy package](https://github.com/omacom/omarchy-pkgs/blob/9b5f58f7bc3a5f524b4c1a98a42b6422ddc67cf4/pkgbuilds/linux-aurora/PKGBUILD#L45) | [851f20b4](https://github.com/omacom/linux-aurora/tree/851f20b4675bdf0f92da370c8677f3f823e43022/include/uapi/linux) |
 | [Aurora Arch package](https://github.com/aurora-silicon/alarm-aurora/blob/3246b3ce65e691cc272bb3d3ff04124fc0fe6bfc/packages/linux-aurora/PKGBUILD) | [ec75a78e](https://github.com/aurora-silicon/linux/tree/ec75a78e48849ad98960676830301ac0a168686d/include/uapi/linux) |
 | Omarchy integration | [c4e976e9](https://github.com/omacom/linux-aurora/blob/c4e976e9b98c7723307370ba1c06b31b85279383/include/uapi/linux/apple-sep.h) |
-| Aurora main | [5a84cbb5](https://github.com/aurora-silicon/linux/blob/5a84cbb55949917838d2cb132d450c660f6b5e36/include/uapi/linux/apple-sep.h) |
+| Aurora main, initial comparison | [5a84cbb5](https://github.com/aurora-silicon/linux/blob/5a84cbb55949917838d2cb132d450c660f6b5e36/include/uapi/linux/apple-sep.h) |
+| Aurora main, subsequent comparison | [3de40eb4](https://github.com/aurora-silicon/linux/tree/3de40eb4f0dacc8abe70c7a13f88267a069bbc6c/include/uapi/linux) |
 
-Aurora's [PNON driver](https://github.com/aurora-silicon/linux/blob/5a84cbb55949917838d2cb132d450c660f6b5e36/drivers/soc/apple/pnon.rs#L197-L225)
+Between the two Aurora main revisions, the SEP and PNON drivers, the Apple
+NVMe driver, MTD and SPI paths, and the T8103 and SPI flash device tree
+definitions were unchanged. The newer [Omarchy package definition](https://github.com/omacom/omarchy-pkgs/blob/c66be10253a88b4bb38da6786974f7fad014d0a3/pkgbuilds/linux-aurora/PKGBUILD)
+still pinned the same Linux revision.
+
+Aurora's [PNON driver](https://github.com/aurora-silicon/linux/blob/3de40eb4f0dacc8abe70c7a13f88267a069bbc6c/drivers/soc/apple/pnon.rs#L197-L225)
 handles LocalPolicy transactions. The [Omarchy package interface](https://github.com/omacom/linux-aurora/blob/851f20b4675bdf0f92da370c8677f3f823e43022/drivers/soc/apple/pnon_dev.rs)
 also exposes boot policy operations. Neither supplies fresh AP and SEP
 nonces for an SFR transaction. On the inspected boot the driver was in
@@ -709,7 +756,7 @@ The firmware MTD partition is marked read-only. No atomic transaction
 covering the SPI flash and ANS firmware namespace was found in these
 drivers. Raw writable storage alone would not establish a safe update.
 
-[Omarchy's firmware command](https://github.com/omacom/omarchy/blob/79f3a4a32cc65881325a022ef0558289ddd72fb1/bin/omarchy-update-firmware)
+[Omarchy's firmware command](https://github.com/omacom/omarchy/blob/3ea055a040c9dc3ebec37f5dd8cba709b38cd486/bin/omarchy-update-firmware)
 calls fwupd. No Apple SFR update provider or EFI system resource table
 was found on this host. [Aurora's J313 qualification](https://github.com/aurora-silicon/aurora-installer/pull/332)
 concerns the OS boot stub. The [whole-disk guide](https://github.com/aurora-silicon/aurora-installer/blob/fa373389cf91b1846fe53fe4f4742e6ab2dede1b/macOS/docs/whole-disk.md#L85)

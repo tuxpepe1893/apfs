@@ -73,7 +73,7 @@ fn artifact_name(rel: &str) -> Result<()> {
     }
 }
 
-pub(super) fn open_regular(path: &Path, limit: u64) -> Result<File> {
+pub(crate) fn open_regular(path: &Path, limit: u64) -> Result<File> {
     require_regular_file(path, "staging artifact")?;
     let file = OpenOptions::new()
         .read(true)
