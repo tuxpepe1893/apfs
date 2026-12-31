@@ -707,7 +707,7 @@ fn nand_full_stage_bundle_isc_and_ean_swap_round_trip() {
         stage_isc_image: Some(fx.isc_path.clone()),
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
-        include_fud: false,
+        selection: Selection::Core,
     };
 
     let source_ean = fs::read(&fx.ean_path).unwrap();
@@ -852,7 +852,7 @@ fn fallback_boot_targets_ifw1_instead_of_overwriting_booted_ifw2() {
         stage_isc_image: None,
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
-        include_fud: false,
+        selection: Selection::Core,
     };
     let prep = prepare_stage(&args).unwrap();
     let plan = prep.ean_slot_plan.as_ref().unwrap();
@@ -891,11 +891,19 @@ fn download_and_upgrade_use_the_same_hardware_and_release_checks() {
     let zip = Archive::open(source::open(path).unwrap()).unwrap();
     let (mut manifest, _) = open_manifest(&zip).unwrap();
     let pair = facts.identity.unwrap();
-    let checked = check_download_payloads(&zip, &manifest, pair, &facts, false).unwrap();
-    let report = preview_upgrade(&facts, path, Some("27.3.1"), Some("26C91"), None, false).unwrap();
+    let checked = check_download_payloads(&zip, &manifest, pair, &facts, Selection::Core).unwrap();
+    let report = preview_upgrade(
+        &facts,
+        path,
+        Some("27.3.1"),
+        Some("26C91"),
+        None,
+        Selection::Core,
+    )
+    .unwrap();
     assert_eq!(
         report.get("components").unwrap().as_array().unwrap().len(),
-        checked
+        checked.0
     );
     for flag in [
         "live_commit_ready",
@@ -906,16 +914,16 @@ fn download_and_upgrade_use_the_same_hardware_and_release_checks() {
     ] {
         assert_eq!(report.get(flag).unwrap().as_bool(), Some(false));
     }
-    assert!(preview_upgrade(&facts, path, Some("27.3"), None, None, false).is_err());
-    assert!(preview_upgrade(&facts, path, None, Some("26C92"), None, false).is_err());
+    assert!(preview_upgrade(&facts, path, Some("27.3"), None, None, Selection::Core).is_err());
+    assert!(preview_upgrade(&facts, path, None, Some("26C92"), None, Selection::Core).is_err());
     facts.sfr_proposed_present = true;
-    assert!(preview_upgrade(&facts, path, None, None, None, false).is_err());
+    assert!(preview_upgrade(&facts, path, None, None, None, Selection::Core).is_err());
     facts.sfr_proposed_present = false;
     facts.soc_board.as_mut().unwrap().1 = "j314".into();
-    assert!(check_download_payloads(&zip, &manifest, pair, &facts, false).is_err());
+    assert!(check_download_payloads(&zip, &manifest, pair, &facts, Selection::Core).is_err());
     facts.soc_board = None;
     facts.isc_identity.as_mut().unwrap().security_domain += 1;
-    assert!(check_download_payloads(&zip, &manifest, pair, &facts, false).is_err());
+    assert!(check_download_payloads(&zip, &manifest, pair, &facts, Selection::Core).is_err());
     facts.isc_identity = None;
     // A mismatched per-identity build must not pass the cache validator.
     let PlistValue::Dict(root) = &mut manifest else {
@@ -937,7 +945,7 @@ fn download_and_upgrade_use_the_same_hardware_and_release_checks() {
     };
     info.push(("BuildNumber".into(), PlistValue::String("26C93".into())));
     assert!(
-        matches!(check_download_payloads(&zip, &manifest, pair, &facts, false), Err(crate::Error::Refused(msg)) if msg.contains("BuildNumber"))
+        matches!(check_download_payloads(&zip, &manifest, pair, &facts, Selection::Core), Err(crate::Error::Refused(msg)) if msg.contains("BuildNumber"))
     );
     fs::remove_dir_all(dir).unwrap();
 }
@@ -963,7 +971,7 @@ fn refuses_downgrade_same_version_bad_digest_and_non_regular_files() {
         stage_isc_image: None,
         stage_ean_image: None,
         swap_ean: false,
-        include_fud: false,
+        selection: Selection::Core,
     };
     // Same-version refused without --allow-same-version.
     assert!(prepare_stage(&base).is_err());
@@ -1326,7 +1334,7 @@ fn ean_stage_args(fx: &FixtureSet) -> StageArgs {
         stage_isc_image: None,
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
-        include_fud: false,
+        selection: Selection::Core,
     }
 }
 

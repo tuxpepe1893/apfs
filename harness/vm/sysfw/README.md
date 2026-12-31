@@ -25,10 +25,13 @@ and exit codes of all ten `sysfw` actions.
   Matching iBoot alone leaves the exact build unknown. Conflicting iBoot
   evidence must produce an inconsistent verdict. Live upgrade stays disabled.
 - The harness generates an unsigned ZIP with a J313 Update manifest and three
-  inert IM4P test payloads. A saved catalog points at this private cache
+  inert IM4P test payloads and a two-entry Timer FTAB. A saved catalog
+  points at this private cache
   entry. Offline download must check the catalog checksum, SHA-256 pin and
   two core SHA-384 component digests. With `--include-fud` it must check
   the additional ANE payload. A wrong pin or same-version request fails.
+  With `--include-peripherals` the guest also verifies selection of the
+  Timer update object and rejects substitution of the restore object.
   Live NOR inspection rejects fixture inputs.
 - A dry run with an output path must fail without creating the path.
   A separate rehearsal creates a bundle, checks its history and inspects

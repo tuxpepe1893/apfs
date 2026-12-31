@@ -8,6 +8,8 @@
 //! (`nsih`, `coih`, …) name the boot objects it allows. Only parsing; nothing
 //! here checks a signature.
 
+pub(crate) mod sefw;
+
 use std::collections::BTreeMap;
 
 use crate::Error;
@@ -617,6 +619,28 @@ pub(crate) mod tests {
 
     pub fn octets(b: &[u8]) -> Vec<u8> {
         tlv(&[0x04], b)
+    }
+
+    #[test]
+    fn se_update_binds_both_distinct_encoded_headers_and_rejects_truncation() {
+        use crate::hash::sha256;
+        let header = |n| seq(&[ia5s(b"UPLD"), seq(&[int(n)])]);
+        let record = |n| seq(&[
+            int(0), octets(&[7;32]), ia5s(b"release"), header(n),
+            seq(&[seq(&[int(1)])]),
+        ]);
+        let packet = |a,b| seq(&[int(1),seq(&[record(a),record(b)])]);
+        let raw = packet(2,1);
+        let (production,development) = (sha256(&header(1)),sha256(&header(2)));
+        let check = |b:&[u8]| sefw::check(b,&production,&development);
+        assert_eq!(check(&raw).unwrap(),[1,1]);
+        assert!(check(&packet(2,2)).is_err());
+        assert!(check(&packet(1,3)).is_err());
+        assert!(sefw::check(&raw,&production,&production).is_err());
+        for i in 0..raw.len() {
+            assert!(check(&raw[..i]).is_err());
+        }
+        assert!(check(&[raw.as_slice(),b"extra"].concat()).is_err());
     }
 
     #[test]

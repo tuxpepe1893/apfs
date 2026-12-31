@@ -44,6 +44,17 @@ def cached_update(archive):
                 "Digest": hashlib.sha384(payload).digest(),
             }
         components["ANE"]["Info"]["IsFUDFirmware"] = True
+        # The Timer digest covers rkos only. The restore entry goes first
+        # and uses other bytes to catch selection by directory position.
+        path = "Firmware/rt13m0/Release/ftab.bin"
+        table = (bytes(32) + b"rkosftab" + struct.pack("<II", 2, 0)
+                 + struct.pack("<4sIII", b"rrko", 80, 4, 0)
+                 + struct.pack("<4sIII", b"rkos", 84, 4, 0) + b"old!new!")
+        image.writestr(zipfile.ZipInfo(path), table)
+        components["Timer,RTKitOS,1"] = {
+            "Info": {"Path": path, "IsFTAB": True},
+            "Digest": hashlib.sha384(b"new!").digest(),
+        }
         identity = {
             "ApBoardID": "0x26", "ApChipID": "0x8103", "ApSecurityDomain": "0x1",
             "Info": {"DeviceClass": "j313ap", "RestoreBehavior": "Update",

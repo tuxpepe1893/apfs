@@ -36,6 +36,7 @@ pub(super) fn component_name(key: &str) -> Result<()> {
 
 fn artifact_name(rel: &str) -> Result<()> {
     match rel {
+        s if super::peripheral::timer_path(s) => Ok(()),
         "metadata/SystemVersion.plist"
         | "metadata/RestoreVersion.plist"
         | "metadata/bootcaches.plist"
@@ -217,6 +218,9 @@ pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Res
         receipts.push((rel.to_string(), hex(&sha256(bytes)), bytes.len()));
         Ok(())
     };
+    for (name, bytes) in &prep.peripherals.images {
+        write(name, bytes)?;
+    }
     if prep.personalized {
         for c in prep
             .components
@@ -385,6 +389,33 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
             required.insert(format!("nor/{key}.img4"));
         }
     }
+    if let Some(packages) = plan.get("peripheral_checks") {
+        let Some(packages) = packages.as_object() else {
+            refuse!("invalid peripheral checks")
+        };
+        for (key, item) in packages {
+            if !keys.insert(key.to_ascii_lowercase())
+                || flag(item, "whole_container_verified")?
+                || flag(item, "ticket_checked")?
+            {
+                refuse!("invalid or ambiguous peripheral check for {key}");
+            }
+            match (key.as_str(), item.str_field("checked")) {
+                ("SE,UpdatePayload", Some("upld-headers"))
+                    if !flag(item, "stream_digests_checked")? => {}
+                ("Baobab,TCON", Some("firmware-descriptor-and-panel-data"))
+                    if !flag(item, "main_payload_verified")? => {}
+                (_, Some("rkos")) => {
+                    let name = format!("peripherals/{key}.rkos");
+                    if !super::peripheral::timer_path(&name) {
+                        refuse!("invalid Timer key")
+                    }
+                    required.insert(name);
+                }
+                _ => refuse!("invalid peripheral digest scope for {key}"),
+            }
+        }
+    }
     let has = |role: ComponentRole| roles.contains(role.as_str());
     if !has(ComponentRole::PrimaryBoot)
         || !has(ComponentRole::SepFirmware)
@@ -506,6 +537,25 @@ pub fn verify(root: &Path) -> Result<JsonValue> {
         };
         if receipt.str_field("sha256") != Some(digest(&path, len)?.as_str()) {
             refuse!("staging artifact checksum mismatch for {rel}");
+        }
+        if let Some(key) = rel
+            .strip_prefix("peripherals/")
+            .and_then(|s| s.strip_suffix(".rkos"))
+        {
+            let item = plan
+                .get("peripheral_checks")
+                .and_then(|p| p.get(key))
+                .ok_or_else(|| Error::Refused("missing Timer record".into()))?;
+            let mut raw = Vec::new();
+            open_regular(&path, 32 << 20)?
+                .take((32 << 20) + 1)
+                .read_to_end(&mut raw)?;
+            if raw.len() as u64 != len
+                || item.get("rkos_bytes").and_then(JsonValue::as_u64) != Some(len)
+                || item.str_field("rkos_sha384") != Some(hex(&crate::hash::sha384(&raw)).as_str())
+            {
+                refuse!("Timer image does not match its rkos digest or size")
+            }
         }
     }
     for item in root.read_dir()? {

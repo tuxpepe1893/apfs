@@ -183,6 +183,8 @@ commands:
       --dry-run --ipsw <file>  check local payloads against this Mac's --isc
       --include-fud            also check Update IM4Ps marked IsFUDFirmware
                                (download, upgrade --dry-run, verify and stage)
+      --include-peripherals    include FUD plus Timer, TCON and SE package checks
+                               (download, upgrade --dry-run and stage)
       --inspect-nor            cross-check live SPI NOR, SFR and EAN read only
                                (also available for status and verify)
       --target <v> --build <b> require this exact release for the candidate
@@ -426,7 +428,7 @@ struct Args {
     stage_ean_image: Option<PathBuf>,
     swap_ean: bool,
     inspect_nor: bool,
-    include_fud: bool,
+    sysfw_selection: sysfw_stage::Selection,
     // upgrade-stub options
     upgrade_status: bool,
     upgrade_rollback: bool,
@@ -733,6 +735,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--clear-defer"
                 | "--allow-same-version"
                 | "--include-fud"
+                | "--include-peripherals"
                 | "--inspect-nor"
                 | "--swap-ean"
         ) {
@@ -884,10 +887,16 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
-                "--include-fud" => {
-                    if std::mem::replace(&mut a.include_fud, true) {
-                        return Err(usage("--include-fud given twice".into()));
+                "--include-fud" | "--include-peripherals" => {
+                    use sysfw_stage::Selection;
+                    if a.sysfw_selection != Selection::Core {
+                        return Err(usage("choose one extended firmware selection".into()));
                     }
+                    a.sysfw_selection = if flag == "--include-fud" {
+                        Selection::Fud
+                    } else {
+                        Selection::Peripherals
+                    };
                     continue;
                 }
                 "--inspect-nor" => {

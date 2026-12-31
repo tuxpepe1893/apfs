@@ -151,7 +151,7 @@ candidate=(upgrade --dry-run --offline --ipsw "$ipsw" "${snapshot[@]}" --target 
 check_json 6 '.hardware_writes == false and .candidate.published == false and
     .candidate.ipsw_build == "26C91" and .candidate.device_class == "j313ap" and
     (.candidate.components | length == 2) and .live_commit_ready == false' "${candidate[@]}" --build 26C91
-check_json 6 '.hardware_writes == false and .candidate.unselected_manifest_keys == [] and
+check_json 6 '.hardware_writes == false and .candidate.unselected_manifest_keys == ["Timer,RTKitOS,1"] and
     (.candidate.components | length == 3) and
     any(.candidate.components[]; .key == "ANE" and .role == "fud-im4p")' "${candidate[@]}" --include-fud
 check_json 1 '.action == "error" and (.error | contains("requested release"))' "${candidate[@]}" --build 26C92
@@ -162,7 +162,7 @@ check_json 2 '.action == "error" and .exit_code == 2' "${stage[@]}" --dry-run --
 bundle=/tmp/rehearsal
 check_json 4 '.published == true and .live_commit_ready == false and
     .installation_authorized == false and (.components | length == 2) and
-    .unselected_manifest_keys == ["ANE"] and
+    .unselected_manifest_keys == ["ANE","Timer,RTKitOS,1"] and
     all(.components[]; .manifest_digest_ok == true and .ticket_digest_ok == false)' \
     "${stage[@]}" --output "$bundle"
 check_json 0 '.artifacts_verified == true and .plan.ipsw_build == "26C91"' \
@@ -176,6 +176,21 @@ check_json 0 '.artifacts_verified == true and (.plan.artifacts | length == 3)' \
     verify --bundle /tmp/expanded
 cat /tmp/expanded/payloads/SEP.im4p >/tmp/expanded/payloads/ANE.im4p
 check_json 1 '.action == "error" and (.error | contains("checksum mismatch"))' verify --bundle /tmp/expanded
+
+# Check the separate Timer subfile and refuse a same-size restore image.
+check_json 0 '.peripheral_checks["Timer,RTKitOS,1"].checked == "rkos" and
+    .peripheral_checks["Timer,RTKitOS,1"].whole_container_verified == false' \
+    "${download[@]}" --include-peripherals --current 27.2.1 --sha256 "$pin"
+check_json 6 '.candidate.unselected_manifest_keys == [] and .hardware_writes == false' \
+    "${candidate[@]}" --include-peripherals
+check_json 2 '.action == "error"' "${stage[@]}" --include-fud --include-peripherals
+check_json 4 '.published == true and (.artifacts | length == 4)' \
+    "${stage[@]}" --include-peripherals --output /tmp/peripherals
+check_json 0 '.artifacts_verified == true' verify --bundle /tmp/peripherals
+timer=/tmp/peripherals/peripherals/Timer,RTKitOS,1.rkos
+[[ $(<"$timer") == new! ]]
+printf 'old!' >"$timer"
+check_json 1 '.action == "error" and (.error | contains("checksum mismatch"))' verify --bundle /tmp/peripherals
 
 # A same-size substitution must fail checksum validation. Recovery advice
 # leaves the damaged copy intact for inspection.

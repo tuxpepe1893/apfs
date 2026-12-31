@@ -47,6 +47,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
         ],
         "stage" => &[
             "--include-fud",
+            "--include-peripherals",
             "--json",
             "--current",
             "--target",
@@ -90,6 +91,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
         ],
         "download" => &[
             "--include-fud",
+            "--include-peripherals",
             "--json",
             "--catalog",
             "--product",
@@ -122,6 +124,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
         "recover" => &["--json", "--bundle"],
         "upgrade" => &[
             "--include-fud",
+            "--include-peripherals",
             "--inspect-nor",
             "--json",
             "--ipsw",
@@ -346,8 +349,8 @@ fn validate_download(
     release: &Release,
     pair: (u64, u64),
     facts: &Facts,
-    include_fud: bool,
-) -> Result<usize> {
+    selection: stage::Selection,
+) -> Result<(usize, J)> {
     let location = path
         .to_str()
         .ok_or_else(|| usage("invalid IPSW cache path"))?;
@@ -367,7 +370,7 @@ fn validate_download(
     {
         refuse!("cached restore manifest disagrees with the selected Apple release");
     }
-    stage::check_download_payloads(&archive, &manifest, pair, facts, include_fud)
+    stage::check_download_payloads(&archive, &manifest, pair, facts, selection)
 }
 
 fn discovery(action: &str, a: &Args) -> Result<u8> {
@@ -474,13 +477,15 @@ fn discovery(action: &str, a: &Args) -> Result<u8> {
                 eprintln!("Checking the cache and verifying the selected IPSW");
             }
             let mut checked = 0;
+            let mut peripherals = J::Object(Object::new());
             let cached = sysfw_cache::download(
                 a.cache_dir.as_deref().unwrap(),
                 r,
                 a.sha256.as_deref(),
                 a.offline,
                 |path| {
-                    checked = validate_download(path, r, pair.unwrap(), &f, a.include_fud)?;
+                    (checked, peripherals) =
+                        validate_download(path, r, pair.unwrap(), &f, a.sysfw_selection)?;
                     Ok(())
                 },
             )?;
@@ -488,6 +493,7 @@ fn discovery(action: &str, a: &Args) -> Result<u8> {
             root.insert("bytes".into(), number(Some(cached.size)));
             root.insert("sha256".into(), J::Str(cached.sha256.clone()));
             root.insert("manifest_checked".into(), J::Bool(true));
+            root.insert("peripheral_checks".into(), peripherals);
             root.insert("payload_digests_checked".into(), J::Int(checked as i64));
             root.insert(
                 "sha256_pin_matched".into(),
@@ -563,7 +569,7 @@ fn rehearsal(a: Args) -> Result<u8> {
         stage_isc_image: a.stage_isc_image,
         stage_ean_image: a.stage_ean_image,
         swap_ean: a.swap_ean,
-        include_fud: a.include_fud,
+        selection: a.sysfw_selection,
     };
     stage::run_report(&args, a.json).map(Verdict::code)
 }
@@ -696,7 +702,7 @@ pub fn run(a: Args) -> Result<u8> {
         ));
     }
     if action == "verify"
-        && (a.ipsw.is_some() || a.include_fud || a.offline)
+        && (a.ipsw.is_some() || a.sysfw_selection != stage::Selection::Core || a.offline)
         && (!a.inspect_nor || a.ipsw.as_deref().is_none_or(|p| p.contains("://")))
     {
         return Err(usage(
@@ -727,9 +733,9 @@ pub fn run(a: Args) -> Result<u8> {
         None
     };
     if action == "upgrade" {
-        if a.include_fud && a.ipsw.is_none() {
+        if a.sysfw_selection != stage::Selection::Core && a.ipsw.is_none() {
             return Err(usage(
-                "--include-fud needs --dry-run and --ipsw for upgrade",
+                "extended firmware selection needs --dry-run and --ipsw for upgrade",
             ));
         }
         if a.ipsw.is_some() && a.mode != Some(Mode::DryRun) {
@@ -807,7 +813,7 @@ pub fn run(a: Args) -> Result<u8> {
     }
     if action == "verify" {
         if let (Some(path), Some(nor), Some(wanted)) = (a.ipsw.as_deref(), nor.as_ref(), wanted) {
-            let reference = stage::verify_installed(&f, path, wanted, nor, a.include_fud)?;
+            let reference = stage::verify_installed(&f, path, wanted, nor, a.sysfw_selection)?;
             if !a.json {
                 println!("  Reference comparison\n{}", reference.to_pretty_string());
             }
@@ -832,7 +838,7 @@ pub fn run(a: Args) -> Result<u8> {
                 a.target.as_deref(),
                 a.build.as_deref(),
                 nor.as_ref(),
-                a.include_fud,
+                a.sysfw_selection,
             )?;
             if !a.json {
                 println!(

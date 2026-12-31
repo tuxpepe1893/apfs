@@ -16,6 +16,7 @@
 
 pub mod bundle;
 mod metadata;
+mod peripheral;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -66,6 +67,29 @@ pub const OPEN_LIVE_COMMIT_GATES: [&str; 5] = [
     "M5-recovery: proven per-Mac DFU revive and physical A/B fallback before live writes",
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Selection {
+    #[default]
+    Core,
+    Fud,
+    Peripherals,
+}
+
+impl Selection {
+    fn inspect(
+        self,
+        zip: &Archive,
+        prefix: &str,
+        entries: &PlistValue,
+    ) -> Result<peripheral::Checks> {
+        if self == Self::Peripherals {
+            peripheral::load(zip, prefix, entries)
+        } else {
+            Ok(peripheral::Checks::default())
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StageArgs {
     pub isc: Option<PathBuf>,
@@ -85,7 +109,7 @@ pub struct StageArgs {
     pub stage_isc_image: Option<PathBuf>,
     pub stage_ean_image: Option<PathBuf>,
     pub swap_ean: bool,
-    pub include_fud: bool,
+    pub selection: Selection,
 }
 
 /// Logical destination bucket for a BuildManifest component, derived purely
@@ -198,6 +222,7 @@ pub struct NandSnapshotBundle {
 pub struct PreparedStage {
     metadata: Option<metadata::Metadata>,
     unselected: Vec<String>,
+    peripherals: peripheral::Checks,
     pub facts: Facts,
     pub verdict: Verdict,
     pub target_floor: String,
@@ -919,10 +944,13 @@ pub(super) fn check_download_payloads(
     manifest: &PlistValue,
     pair: (u64, u64),
     facts: &Facts,
-    include_fud: bool,
-) -> Result<usize> {
+    selection: Selection,
+) -> Result<(usize, JsonValue)> {
     let update = checked_update(manifest, Some(pair), None, facts)?;
-    Ok(verify_components(zip, "", update.entries, None, include_fud)?.len())
+    let count =
+        verify_components(zip, "", update.entries, None, selection != Selection::Core)?.len();
+    let packages = selection.inspect(zip, "", update.entries)?;
+    Ok((count, JsonValue::Object(packages.reports)))
 }
 
 /// Verify identity and property types only. No live nonce or authorization is
@@ -1193,7 +1221,7 @@ pub(super) fn verify_installed(
     path: &str,
     wanted: (&str, &str),
     nor: &sysfw::nor::Report,
-    include_fud: bool,
+    selection: Selection,
 ) -> Result<JsonValue> {
     require_regular_file(Path::new(path), "--ipsw")?;
     if !facts
@@ -1208,7 +1236,7 @@ pub(super) fn verify_installed(
             ipsw: path.into(),
             target: Some(wanted.0.into()),
             allow_same_version: true,
-            include_fud,
+            selection,
             ..StageArgs::default()
         },
         facts.clone(),
@@ -1236,7 +1264,7 @@ pub(super) fn preview_upgrade(
     target: Option<&str>,
     build: Option<&str>,
     nor: Option<&sysfw::nor::Report>,
-    include_fud: bool,
+    selection: Selection,
 ) -> Result<JsonValue> {
     require_regular_file(Path::new(path), "--ipsw")?;
     if facts.system_firmware().is_none() {
@@ -1244,7 +1272,7 @@ pub(super) fn preview_upgrade(
     }
     let args = StageArgs {
         ipsw: path.into(),
-        include_fud,
+        selection,
         target: target.map(str::to_owned),
         ..StageArgs::default()
     };
@@ -1428,8 +1456,9 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         prefix,
         entries,
         parsed_ticket.as_ref().zip(apticket_bytes.as_deref()),
-        args.include_fud,
+        args.selection != Selection::Core,
     )?;
+    let peripherals = args.selection.inspect(&zip, prefix, entries)?;
     let metadata = if prefix.is_empty() {
         metadata::load(
             &zip,
@@ -1548,13 +1577,19 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
     if args.stage_isc_image.is_some() && facts.isc_identity.is_none() {
         refuse!("staging iSCPreboot requires an existing device identity");
     }
-    let selected: BTreeSet<_> = components.iter().map(|c| c.manifest_key.as_str()).collect();
+    let mut selected: BTreeSet<_> = components.iter().map(|c| c.manifest_key.as_str()).collect();
+    for key in peripherals.reports.keys() {
+        if !selected.insert(key) {
+            refuse!("ambiguous IM4P and peripheral classification for {key}");
+        }
+    }
     let unselected = unique_dict(entries, "Update Manifest")?
         .iter()
         .filter(|(name, _)| !selected.contains(name.as_str()))
         .map(|(name, _)| name.clone())
         .collect();
     Ok(PreparedStage {
+        peripherals,
         unselected,
         metadata,
         facts,
@@ -1986,6 +2021,10 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
     root.insert("schema_version".into(), JsonValue::Int(1));
     root.insert("live_commit_ready".into(), JsonValue::Bool(false));
     root.insert("action".into(), JsonValue::Str("stage".into()));
+    root.insert(
+        "peripheral_checks".into(),
+        JsonValue::Object(prep.peripherals.reports.clone()),
+    );
     root.insert(
         "unselected_manifest_keys".into(),
         JsonValue::Array(

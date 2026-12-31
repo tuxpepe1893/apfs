@@ -83,14 +83,32 @@ only a major and minor version. For a newer build, the preview instead
 lists unchanged, different and unbound tags relative to the installed ticket.
 The older ticket cannot authorize changed payloads.
 
-The hardware script enables `--include-fud` for download, upgrade preview and
-staging. This adds non-restore IM4Ps under `Firmware/` marked
+The optional `--include-fud` flag adds non-restore IM4Ps under `Firmware/` marked
 `IsFUDFirmware`. These can include GPU, display, input and other coprocessor
 firmware. An Update identity can reference the same ZIP member with
 different effective tags. Each selected object must match its own manifest
-digest after applying that tag. Inspect `unselected_manifest_keys` for the
-remainder, which can include OS images, restore-only items, FTAB containers
-and other peripheral formats. The list is not a count of pending updates.
+digest after applying that tag.
+
+The hardware script uses `--include-peripherals` for download, upgrade preview
+and staging. It includes the FUD selection and reports additional J313
+`peripheral_checks` separately from the IM4Ps. These packages have their own
+ticket requirements. No peripheral is programmed.
+
+* For Timer, the manifest SHA-384 covers the `rkos` subfile. Check the whole
+  FTAB directory for overlaps, bounds and duplicate tags and keep only this
+  subfile in `peripherals/`. A separate entry named `rrko` is for restore.
+* For the display, compare the TCON descriptor against BuildManifest and
+  verify the SHA-256 of each panel variant's configuration and image data
+  against its package digest. The main TCON firmware remains unverified.
+* For the Secure Element, check the encoded production and development UPLD
+  headers against their distinct SHA-256 values. The following command
+  streams remain unverified. Neither the display nor the Secure Element
+  package is copied to the bundle.
+
+`container_sha256` identifies the input bytes for comparing runs. It does
+not authenticate the container. Inspect `unselected_manifest_keys` for
+remaining OS images, restore items or other formats. The list is not a count
+of pending updates.
 
 The candidate comparison reports only observed destinations. On J313 the
 27.3.1 Update staging plan also groups DeviceTree, iBoot and iBootData as

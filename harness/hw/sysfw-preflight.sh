@@ -63,11 +63,11 @@ if (( $# == 8 )); then
     ' "$out/before.json" "$out/reference.json" >/dev/null
     echo "Verified installed IFW, NEFW, SEP and SFR metadata against $current ($installed_build)"
 fi
-identity=(--include-fud --board-id "$board" --chip-id "$chip" --current "$current" --target "$version")
+identity=(--include-peripherals --board-id "$board" --chip-id "$chip" --current "$current" --target "$version")
 echo "Checking Apple restore image for $version ($build) from $current"
 expect 0 "$out/download.json" "$cli" sysfw download "${identity[@]}" --build "$build" --cache-dir "$cache" --json
 image=$(jq -er '.path' "$out/download.json")
-expect 6 "$out/preview.json" "${live[@]}" upgrade --include-fud --dry-run --offline "${inputs[@]}" --build "$build" --ipsw "$image"
+expect 6 "$out/preview.json" "${live[@]}" upgrade --include-peripherals --dry-run --offline "${inputs[@]}" --build "$build" --ipsw "$image"
 expect 4 "$out/stage.json" "$cli" sysfw stage --offline "${identity[@]}" --ipsw "$image" --output "$out/bundle" --json
 expect 0 "$out/verify.json" "$cli" sysfw verify --bundle "$out/bundle" --json
 jq -es '
@@ -78,6 +78,8 @@ jq -es '
     $download.release.build == $stage.ipsw_build and $download.release.version == $stage.ipsw_version and
     $preview.candidate.components == $stage.components and $stage == $verify.plan and
     $stage.ipsw_metadata == true and $preview.candidate.declared_boot_paths == $stage.declared_boot_paths and
+    $stage.peripheral_checks == $preview.candidate.peripheral_checks and
+    $stage.peripheral_checks == $download.peripheral_checks and
     $stage.unselected_manifest_keys == $preview.candidate.unselected_manifest_keys and
     (($preview.candidate.storage_comparison.unmapped_tags - ($stage.declared_boot_paths|keys))|length) == 0 and
     $preview.candidate.storage_comparison != null and $verify.artifacts_verified == true and
@@ -86,6 +88,7 @@ jq -es '
 trap - ERR
 jq '{installed, candidate: .candidate.ipsw_version, build: .candidate.ipsw_build,
     expected_iboot: .candidate.expected_iboot, checked: (.candidate.components|length),
+    peripheral_checks: (.candidate.peripheral_checks|keys),
     unselected: (.candidate.unselected_manifest_keys|length),
     storage: .candidate.storage_comparison, paths: .candidate.declared_boot_paths,
     hardware_writes, open_live_commit_gates}' "$out/preview.json"
