@@ -1708,3 +1708,124 @@ fn source_reconstruction_rejects_rewritten_receipts_and_wrong_identity() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn distinguishes_software_update_identity_from_system_firmware() {
+    use PlistValue as P;
+    let id = |variant: &str, keys: &[&str], class: &str| {
+        P::Dict(vec![
+            ("ApBoardID".into(), P::String("0x26".into())),
+            ("ApChipID".into(), P::String("0x8103".into())),
+            (
+                "Info".into(),
+                P::Dict(vec![
+                    ("RestoreBehavior".into(), P::String("Update".into())),
+                    ("DeviceClass".into(), P::String(class.into())),
+                    ("Variant".into(), P::String(variant.into())),
+                ]),
+            ),
+            (
+                "Manifest".into(),
+                P::Dict(
+                    keys.iter()
+                        .map(|k| ((*k).into(), P::Dict(vec![])))
+                        .collect(),
+                ),
+            ),
+        ])
+    };
+    let manifest = |ids| P::Dict(vec![("BuildIdentities".into(), P::Array(ids))]);
+    let os_variant = "macOS Customer Software Update";
+    let sfr_variant = "Customer Software Update";
+    let os = id(os_variant, &["SEP"], "j313ap");
+    let keys = ["LLB", "ANS", "SEP"];
+    let sfr = id(sfr_variant, &keys, "j313ap");
+    for pair in [[os.clone(), sfr.clone()], [sfr.clone(), os.clone()]] {
+        let input = manifest(pair.into());
+        let selected = select_update_identity(&input, Some((38, 0x8103)), Some("J313AP")).unwrap();
+        assert_eq!(selected.string_at(&["Info", "Variant"]), Some(sfr_variant));
+    }
+    for ids in [
+        vec![os.clone()],
+        vec![os.clone(), os.clone(), sfr.clone()],
+        vec![os.clone(), sfr.clone(), sfr.clone()],
+        vec![id(os_variant, &["ANS"], "j313ap"), sfr.clone()],
+        vec![os.clone(), id(sfr_variant, &["ANS", "LLB"], "j313ap")],
+        vec![os.clone(), id("unknown", &keys, "j313ap")],
+        vec![os, id(sfr_variant, &keys, "j314ap")],
+    ] {
+        assert!(select_update_identity(&manifest(ids), None, None).is_err());
+    }
+}
+
+#[test]
+fn ota_additional_files_are_checked_by_normalized_type_and_digest() {
+    let dir = tmp_dir("ota-extra");
+    let path = "Firmware/DeviceTree.im4p";
+    let dt = im4p(b"dtre", b"device tree");
+    let digest = sha384(&im4p(b"rdtr", b"device tree"));
+    let mut entry = component_entry(path, digest);
+    let PlistValue::Dict(info) = entry.get_mut("Info").unwrap() else {
+        unreachable!()
+    };
+    info.push(("Img4PayloadType".into(), PlistValue::String("rdtr".into())));
+    let one = PlistValue::Dict(vec![("RestoreDeviceTree".into(), entry.clone())]);
+    let both = PlistValue::Dict(vec![
+        ("RestoreDeviceTree".into(), entry.clone()),
+        ("Extra".into(), entry),
+    ]);
+    let name = "AssetData/boot/Firmware/DeviceTree.im4p";
+    let zip = test_archive(&dir, &[(name, &dt, 0)]);
+    let ticket = im4m(&[], &[(b"rdtr", digest)]);
+    let parsed = Manifest::parse(&ticket).unwrap();
+    let objects = archive::check_ota(&zip, &one, &[], Some(&parsed)).unwrap();
+    assert_eq!(objects["rdtr"], ("RestoreDeviceTree".into(), digest));
+    assert!(archive::check_ota(&zip, &both, &[], None).is_err());
+    for pair in [(b"dtre", digest), (b"rdtr", sha384(&dt))] {
+        let bad = im4m(&[], &[pair]);
+        assert!(
+            archive::check_ota(&zip, &one, &[], Some(&Manifest::parse(&bad).unwrap())).is_err()
+        );
+    }
+    for (file, data, mode) in [
+        (name, im4p(b"dtre", b"changed"), 0),
+        (name, dt.clone(), 0o120777),
+        ("Firmware/DeviceTree.im4p", dt, 0),
+    ] {
+        let zip = test_archive(&dir, &[(file, &data, mode)]);
+        assert!(archive::check_ota(&zip, &one, &[], None).is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ota_release_files_are_required_together_under_boot_prefix() {
+    use PlistValue as P;
+    let dir = tmp_dir("ota-metadata");
+    let system = plist::to_xml(&P::Dict(vec![
+        ("ProductVersion".into(), P::String("27.3.1".into())),
+        ("ProductBuildVersion".into(), P::String("26C91".into())),
+    ]));
+    let restore = plist::to_xml(&P::Dict(vec![
+        ("RestoreVersion".into(), P::String("1".into())),
+        ("RestoreLongVersion".into(), P::String("1,0".into())),
+    ]));
+    let caches = plist::to_xml(&P::Dict(vec![(
+        "bless2".into(),
+        P::Dict(vec![("BootObjects".into(), P::Dict(vec![]))]),
+    )]));
+    let members: [(&str, &[u8], u32); 3] = [
+        ("AssetData/boot/SystemVersion.plist", &system, 0),
+        ("AssetData/boot/RestoreVersion.plist", &restore, 0),
+        ("AssetData/boot/usr/standalone/bootcaches.plist", &caches, 0),
+    ];
+    let check = |zip: &Archive, build: &str| {
+        metadata::load(zip, "AssetData/boot/", "27.3.1", build, Some("1,0"), &[])
+    };
+    assert!(check(&test_archive(&dir, &members[..2]), "26C91").is_err());
+    let zip = test_archive(&dir, &members);
+    assert!(check(&zip, "26B131").is_err());
+    let loaded = check(&zip, "26C91").unwrap().unwrap();
+    assert_eq!(loaded.files["bootcaches.plist"], caches);
+    fs::remove_dir_all(dir).unwrap();
+}

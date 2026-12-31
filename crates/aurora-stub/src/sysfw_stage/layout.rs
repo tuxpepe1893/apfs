@@ -368,6 +368,7 @@ fn from_report(report: &J, plan: &J, require_candidate: bool) -> Result<(J, J)> 
                 "components",
                 "peripheral_checks",
                 "declared_boot_paths",
+                "additional_ota_objects",
                 "unselected_manifest_keys",
                 "target_floor",
                 "ticket_digests_checked",

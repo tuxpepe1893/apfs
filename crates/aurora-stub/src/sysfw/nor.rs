@@ -621,13 +621,21 @@ impl Report {
         &self,
         components: &[stage::VerifiedComponent],
         unselected: &[(String, Option<Vec<u8>>)],
+        extra: &stage::archive::BootObjects,
     ) -> Result<J> {
         use std::collections::BTreeSet;
         let ticket = Manifest::parse(&self.baseline.ticket)?;
-        let selected = components
+        let mut selected = components
             .iter()
             .map(stage::tag_name)
             .collect::<Result<BTreeSet<_>>>()?;
+        let mut verified = BTreeMap::new();
+        for (tag, (name, digest)) in extra {
+            if !selected.insert(tag.as_str()) || ticket.digest(tag) != Some(digest.as_slice()) {
+                refuse!("reference OTA object {tag} does not match the installed ticket");
+            }
+            verified.insert(tag.clone(), J::Str(name.clone()));
+        }
         let mut by_digest: BTreeMap<&[u8], Vec<&str>> = BTreeMap::new();
         let mut without_digest = BTreeSet::new();
         for (key, value) in unselected {
@@ -667,6 +675,7 @@ impl Report {
         Ok(J::Object(BTreeMap::from([
             ("signed_objects".into(), J::Int(ticket.objects.len() as i64)),
             ("verified_payloads".into(), J::Int(selected.len() as i64)),
+            ("additional_ota_objects".into(), J::Object(verified)),
             ("manifest_only".into(), J::Object(matched)),
             ("entries_without_digest".into(), J::Array(absent)),
             ("ambiguous".into(), J::Array(ambiguous)),

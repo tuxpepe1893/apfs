@@ -19,23 +19,27 @@ const MEMBERS: [&str; 3] = [
 
 pub(super) fn load(
     zip: &Archive,
+    prefix: &str,
     version: &str,
     build: &str,
     long: Option<&str>,
     components: &[VerifiedComponent],
 ) -> Result<Option<Metadata>> {
-    if MEMBERS.iter().all(|path| zip.entry(path).is_none()) {
+    if MEMBERS
+        .iter()
+        .all(|path| zip.entry(&format!("{prefix}{path}")).is_none())
+    {
         return Ok(None);
     }
     let mut files = BTreeMap::new();
     let mut paths = BTreeMap::new();
     let mut destinations = BTreeSet::new();
     for path in MEMBERS {
-        let Some(member) = zip.entry(path) else {
-            refuse!("incomplete IPSW metadata: missing {path}")
+        let Some(member) = zip.entry(&format!("{prefix}{path}")) else {
+            refuse!("incomplete firmware metadata: missing {path}")
         };
         if member.is_symlink() || member.is_dir() || member.size == 0 || member.size > 1 << 20 {
-            refuse!("invalid IPSW metadata member {path}");
+            refuse!("invalid firmware metadata member {path}");
         }
         let raw = zip.read(member)?;
         let obj = plist::parse_any(&raw)?;
@@ -45,14 +49,14 @@ pub(super) fn load(
                 if manifest_text(&obj, "ProductVersion")? != version
                     || manifest_text(&obj, "ProductBuildVersion")? != build
                 {
-                    refuse!("IPSW SystemVersion disagrees with Update identity");
+                    refuse!("archive SystemVersion disagrees with Update identity");
                 }
             }
             "RestoreVersion.plist" => {
                 let restore = manifest_text(&obj, "RestoreVersion")?;
                 let full = manifest_text(&obj, "RestoreLongVersion")?;
                 if long.is_some_and(|v| v != full) || full.split(',').next() != Some(restore) {
-                    refuse!("IPSW RestoreVersion disagrees with Update identity");
+                    refuse!("archive RestoreVersion disagrees with Update identity");
                 }
             }
             _ => {

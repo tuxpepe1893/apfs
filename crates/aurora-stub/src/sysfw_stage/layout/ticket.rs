@@ -148,6 +148,19 @@ pub(crate) fn check_ticket_receipt(plan: &J, ticket: &[u8]) -> Result<()> {
         refuse!("supplied ticket differs from the measured receipt");
     }
     let signed = crate::sysfw_stage::verify_stage_ticket(ticket, 0x26, 0x8103, 1, None)?;
+    if let Some(extra) = plan.get("additional_ota_objects") {
+        let Some(items) = extra.as_object() else {
+            refuse!("invalid OTA object receipt")
+        };
+        for (tag, item) in items {
+            let Some(digest) = crate::hash::parse_hex::<48>(string(item, "sha384")?) else {
+                refuse!("invalid {tag} OTA digest")
+            };
+            if signed.digest(tag) != Some(digest.as_slice()) {
+                refuse!("OTA receipt disagrees with signed {tag}")
+            }
+        }
+    }
     let Some(components) = field(plan, "components")?.as_array() else {
         refuse!("missing signed components")
     };

@@ -120,6 +120,83 @@ fn check_type(data: &[u8], info: &P, expected: &[u8]) -> Result<String> {
     Ok(String::from_utf8_lossy(&tag).into_owned())
 }
 
+/// Additional boot files in the firmware-only subset of a J313 OTA.
+/// Keep them separate from the payloads selected for staging. In particular
+/// never substitute a Restore object for its Update counterpart.
+pub(crate) type BootObjects = BTreeMap<String, (String, [u8; 48])>;
+
+pub(super) fn check_ota(
+    zip: &Archive,
+    entries: &P,
+    selected: &[super::VerifiedComponent],
+    ticket: Option<&crate::image4::Manifest>,
+) -> Result<BootObjects> {
+    let mut result = BootObjects::new();
+    let mut budget = 256u64 << 20;
+    let mut seen = selected
+        .iter()
+        .map(super::tag_name)
+        .collect::<Result<BTreeSet<_>>>()?
+        .into_iter()
+        .map(String::from)
+        .collect::<BTreeSet<_>>();
+    for (key, entry) in unique_dict(entries, "OTA Manifest")? {
+        if selected.iter().any(|c| c.manifest_key == *key) {
+            continue;
+        }
+        let Some(info) = entry.get("Info") else {
+            refuse!("missing OTA Info for {key}")
+        };
+        unique_dict(info, "OTA Info")?;
+        let Some(path) = info.string_at(&["Path"]) else {
+            continue;
+        };
+        if ![".im4p", ".trustcache", ".root_hash"]
+            .iter()
+            .any(|ext| path.ends_with(ext))
+        {
+            continue;
+        }
+        if !path.starts_with("Firmware/")
+            || path.contains('\\')
+            || path.split('/').any(|n| matches!(n, "" | "." | ".."))
+        {
+            refuse!("unexpected OTA boot file path for {key}");
+        }
+        let Some(file) = zip.entry(&format!("AssetData/boot/{path}")) else {
+            refuse!("missing OTA boot member for {key}")
+        };
+        if file.is_dir()
+            || file.is_symlink()
+            || file.size == 0
+            || file.size > 32 << 20
+            || file.size > budget
+        {
+            refuse!("excessive or invalid OTA member for {key}");
+        }
+        budget -= file.size;
+        let Some(digest) = entry
+            .get("Digest")
+            .and_then(P::as_data)
+            .and_then(|d| <[u8; 48]>::try_from(d).ok())
+        else {
+            refuse!("missing OTA digest for {key}")
+        };
+        if info.get("HashMethod").is_some() && info.string_at(&["HashMethod"]) != Some("sha2-384") {
+            refuse!("unsupported OTA digest for {key}");
+        }
+        let tag = check_type(&zip.read(file)?, info, &digest)
+            .map_err(|e| Error::Refused(format!("OTA boot object {key}: {e}")))?;
+        if !seen.insert(tag.clone())
+            || ticket.is_some_and(|m| m.digest(&tag) != Some(digest.as_slice()))
+        {
+            refuse!("duplicate OTA tag or ticket mismatch for {tag}");
+        }
+        result.insert(tag, (key.clone(), digest));
+    }
+    Ok(result)
+}
+
 /// Only a local J313 IPSW and the same release and variant as a verified
 /// rehearsal. The caller separately compares all staged artifacts.
 pub(crate) fn inspect(path: &str, plan: &J, offline: bool) -> Result<J> {

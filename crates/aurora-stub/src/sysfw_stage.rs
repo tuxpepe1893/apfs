@@ -240,6 +240,7 @@ pub struct NandSnapshotBundle {
 /// Complete, verified offline staging plan produced by `prepare_stage()`.
 pub struct PreparedStage {
     measured: Option<(JsonValue, JsonValue)>,
+    ota_boot: archive::BootObjects,
     metadata: Option<metadata::Metadata>,
     unselected: Vec<(String, Option<Vec<u8>>)>,
     peripherals: peripheral::Checks,
@@ -858,7 +859,12 @@ pub(crate) fn open_manifest(zip: &Archive) -> Result<(PlistValue, &'static str)>
     if entry.is_symlink() || entry.size > MAX_MANIFEST_BYTES {
         refuse!("archive has a symlink or oversized BuildManifest");
     }
-    let manifest = plist::parse_any(&zip.read(entry)?)?;
+    let raw = zip.read(entry)?;
+    let manifest = if prefix.is_empty() {
+        plist::parse_any(&raw)?
+    } else {
+        plist::parse_ota_manifest(&raw)?
+    };
     unique_dict(&manifest, "root")?;
     Ok((manifest, prefix))
 }
@@ -879,6 +885,7 @@ pub(crate) fn select_update_identity<'a>(
         refuse!("BuildManifest has too many BuildIdentities");
     }
     let mut selected = None;
+    let mut os_update = None;
     for id in ids {
         unique_dict(id, "BuildIdentity")?;
         let Some(info) = id.get("Info") else {
@@ -897,17 +904,50 @@ pub(crate) fn select_update_identity<'a>(
         if board_chip.is_some_and(|hw| hw != (board, chip)) {
             continue;
         }
+        // Apple's Mac OTA includes two Update identities for a single
+        // board. Never choose by array position or by the word Update
+        // alone. An OS-only identity cannot supply the SFR boot pair.
+        if info.string_at(&["Variant"]) == Some("macOS Customer Software Update") {
+            let Some(entries) = id.get("Manifest") else {
+                refuse!("missing OS Update manifest")
+            };
+            unique_dict(entries, "OS Update manifest")?;
+            if entries.get("LLB").is_some()
+                || entries.get("ANS").is_some()
+                || os_update.replace((board, chip, class)).is_some()
+            {
+                refuse!("ambiguous or conflicting OS-only Update identity");
+            }
+            continue;
+        }
         if selected.replace(id).is_some() {
             refuse!(
                 "archive has multiple matching Update BuildIdentities; narrow with --isc or --board-id/--chip-id/--device-class"
             );
         }
     }
-    selected.ok_or_else(|| {
+    let selected = selected.ok_or_else(|| {
         crate::Error::Refused(
             "archive has no matching Update BuildIdentity for the target hardware".into(),
         )
-    })
+    })?;
+    if let Some((board, chip, class)) = os_update {
+        let Some(entries) = selected.get("Manifest") else {
+            refuse!("missing SFR Update manifest")
+        };
+        unique_dict(entries, "SFR Update manifest")?;
+        if selected.string_at(&["Info", "Variant"]) != Some("Customer Software Update")
+            || selected.string_at(&["Info", "DeviceClass"]) != Some(class)
+            || parse_u64(manifest_text(selected, "ApBoardID")?, "ApBoardID")? != board
+            || parse_u64(manifest_text(selected, "ApChipID")?, "ApChipID")? != chip
+            || ["LLB", "ANS", "SEP"]
+                .iter()
+                .any(|k| entries.get(k).is_none())
+        {
+            refuse!("mismatched macOS and SFR Update identities");
+        }
+    }
+    Ok(selected)
 }
 
 /// The cache and offline stage must select and validate the same Update image.
@@ -1315,7 +1355,7 @@ pub(super) fn verify_installed(
         refuse!("reference LLB disagrees with running iBoot1");
     }
     let mut result = nor.reference(&prep.components, &metadata.files)?;
-    let coverage = nor.coverage(&prep.components, &prep.unselected)?;
+    let coverage = nor.coverage(&prep.components, &prep.unselected, &prep.ota_boot)?;
     result
         .as_object_mut()
         .unwrap()
@@ -1571,18 +1611,24 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         parsed_ticket.as_ref().zip(apticket_bytes.as_deref()),
         args.selection != Selection::Core,
     )?;
-    let peripherals = args.selection.inspect(&zip, prefix, entries)?;
-    let metadata = if prefix.is_empty() {
-        metadata::load(
-            &zip,
-            &ipsw_version,
-            &ipsw_build,
-            restore_long_version.as_deref(),
-            &components,
-        )?
+    let ota_boot = if prefix == "AssetData/boot/"
+        && variant == "Customer Software Update"
+        && device_class == "j313ap"
+        && args.selection != Selection::Core
+    {
+        archive::check_ota(&zip, entries, &components, parsed_ticket.as_ref())?
     } else {
-        None
+        BTreeMap::new()
     };
+    let peripherals = args.selection.inspect(&zip, prefix, entries)?;
+    let metadata = metadata::load(
+        &zip,
+        prefix,
+        &ipsw_version,
+        &ipsw_build,
+        restore_long_version.as_deref(),
+        &components,
+    )?;
     let boot_manifest_hash = apticket_bytes.as_deref().map(sha384);
 
     // Plan EAN A/B slot selection using the recorded SFR ticket hash and optional EAN image.
@@ -1695,6 +1741,7 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         .collect();
     Ok(PreparedStage {
         measured: None,
+        ota_boot,
         peripherals,
         unselected,
         metadata,
@@ -2145,6 +2192,22 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
         "ipsw_metadata".into(),
         JsonValue::Bool(prep.metadata.is_some()),
     );
+    if !prep.ota_boot.is_empty() {
+        let extra = prep
+            .ota_boot
+            .iter()
+            .map(|(tag, (key, digest))| {
+                (
+                    tag.clone(),
+                    JsonValue::Object(BTreeMap::from([
+                        ("key".into(), JsonValue::Str(key.clone())),
+                        ("sha384".into(), JsonValue::Str(hex(digest))),
+                    ])),
+                )
+            })
+            .collect();
+        root.insert("additional_ota_objects".into(), JsonValue::Object(extra));
+    }
     if let Some(metadata) = &prep.metadata {
         root.insert(
             "declared_boot_paths".into(),

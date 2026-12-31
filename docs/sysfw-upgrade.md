@@ -14,19 +14,26 @@ system firmware and its own hardware qualification.
 ## Single-machine checks on an M1 MacBook Air
 
 On a J313AP running Linux, the [hardware preflight](../harness/hw/sysfw-preflight.sh)
-checks the installed firmware and stored recovery files, downloads a
-specific UniversalMac IPSW, compares
-the Update identity against the installed payloads, stages unpersonalized
-files and verifies their receipts. It uses no second computer or macOS.
+checks the installed firmware and stored recovery files, obtains an update,
+compares its Update identity against the installed payloads and verifies a
+private bundle of staged files. It uses no second computer or macOS.
 **It stops before authorization, physical writes or activation.** Run as an
 ordinary user with Bash, jq, util-linux, curl, OpenSSL and noninteractive
-sudo for the read-only hardware checks. Use a trusted build. The first run
-may download a complete UniversalMac restore image of over 25 GB.
+sudo for the read-only hardware checks. Use a trusted build. The Software
+Update options also require Python 3.10 or later with the standard library.
 
 ```sh
 cargo build --locked --release -p aurora-stub
-harness/hw/sysfw-preflight.sh --latest
+harness/hw/sysfw-preflight.sh --latest --ota --reference-ota
 ```
+
+`--ota` fetches the firmware subset of a Mac Software Update for the
+candidate. `--reference-ota` does the same for the installed release and
+compares it to the running machine. Either option works independently.
+Apple can remove old products from the catalog. If the installed release
+is unavailable, omit the reference or supply `--reference-ipsw FILE`.
+Without `--ota`, the candidate comes from the full UniversalMac restore
+image, which can exceed 25 GB. Use this path for `--inspect-archive`.
 
 `--latest` requires one Apple iBoot System Container by GPT type and checks
 that its parent is an internal Apple NVMe disk. It selects the newest
@@ -56,6 +63,56 @@ attempt. The reports in `before.json` and `preview.json` must agree on
 installed SFR, NOR, IFW and recovery releases. The script also compares the selected
 build and components with the independently reopened bundle. A successful
 rehearsal can still report inadequate power or incomplete SEP diagnostics.
+
+### Firmware from Mac Software Update
+
+The [download helper](../harness/hw/sysfw_ota.py) runs unprivileged. It
+uses the [Apple software update catalog used by Aurora](https://github.com/aurora-silicon/aurora-installer/blob/fa373389cf91b1846fe53fe4f4742e6ab2dede1b/tools/restore/aurora_restore.py#L66-L69)
+and requires a J313AP asset that declares SFR content for the exact version
+and build. The boot manifest must agree with the compressed preflight
+manifest for the board. On the tested products the OS-only Update identity
+lacks LLB and ANS. The SFR identity includes both and SEP. Duplicate or
+contradictory identities are rejected.
+
+The helper reads HTTPS ranges from Apple's content server, verifies each
+used chunk against the package's SHA-256 integrity table and checks the XAR
+table before following the SharedSupport.dmg entry. It reads the stored
+UDIF sectors, [HFS+ catalog and data forks](https://developer.apple.com/library/archive/technotes/tn/tn1150.html)
+and embedded asset ZIP directly. It does not mount a volume or execute
+installer code. Unsupported compression, fragmentation requiring the HFS+
+overflow tree, unknown layouts and incomplete transfers stop the download.
+Only the selected chunks are checked. The integrity table's SHA-256 trailer
+is a consistency check. HTTPS authenticates the source. Neither grants
+device-specific installation authorization.
+
+On one J313AP the two confirmed releases had these transfer costs.
+
+| Release | Verified installer chunks | Total network bytes | Cached boot ZIP |
+| --- | ---: | ---: | ---: |
+| 27.2.1 (26B131) | 43 | 463,602,083 | 49 MiB |
+| 27.3.1 (26C91) | 44 | 468,366,848 | 50 MiB |
+
+Budget temporary disk space for the verified chunks during download.
+The helper runs an offline `sysfw stage --dry-run` before publishing
+`ota/j313ap-VERSION-BUILD/{firmware.zip,source.json}` in the cache.
+Each reuse checks the local hash and revalidates the archive. A local
+receipt is only meaningful in a trusted cache. For an offline repeat, give
+`--offline-catalog FILE` the saved Apple **restore** catalog used to
+select the version and supply the populated cache. That option forbids
+new OTA downloads too. The OTA helper can also populate one release alone.
+
+```sh
+harness/hw/sysfw_ota.py --cache-dir "$CACHE" --version 27.3.1 --build 26C91
+```
+
+With `--include-fud` or `--include-peripherals`, additional boot and
+restore objects are hashed and recorded in `additional_ota_objects`.
+These checks never select a restore object for the update. On 26C91,
+all 37 staged artifacts matched a separate full IPSW rehearsal by path,
+size and digest. The subset excludes the operating system and cannot be
+used as a complete restore image.
+
+### Installed firmware checks
 
 For the installed firmware alone, run
 
@@ -162,9 +219,19 @@ The older ticket cannot authorize changed payloads.
 Only `verified_payloads` counts bytes checked from the archive. A
 `manifest_only` entry has a unique digest match in the Update identity
 without verification of the corresponding file. Ambiguous, unmatched and
-missing manifest digests are separate. For example, 26B131 on one J313
-yielded 32 verified payloads, 20 additional manifest matches, four entries
-without a digest and two unmatched restore tags (`rdsk`, `rtsc`).
+missing manifest digests are separate. On one J313 running 26B131 the
+installed ticket had 58 objects. The source affected the comparison.
+
+| Reference | Bytes verified | Manifest only | No file or digest | Unmatched |
+| --- | ---: | ---: | ---: | ---: |
+| Restore IPSW | 32 | 20 | 4 | 2 |
+| Mac Software Update | 49 | 5 | 4 | 0 |
+
+The two differing restore tags (`rdsk`, `rtsc`) agree with Software Update.
+Its reference verified 32 selected payloads and 17 additional objects by
+digest against the installed ticket. Only the manifest digests were matched
+for `krnl`, `msys`, `rdsk`, `rkrn` and `rosi`. The four entries `ftap`,
+`ftsp`, `rfta` and `rfts` lack a file and digest in that manifest.
 A release match never certifies the complete archive or the restore path.
 
 The optional `--include-fud` flag adds non-restore IM4Ps under `Firmware/` marked
@@ -447,7 +514,7 @@ fixture write flags. The archive may also be an HTTPS URL for range reads
 without `--offline`. This checks selected members only. Staging accepts either
 a restore IPSW or an SFR OTA with a single manifest at the expected location.
 
-* Selection requires one matching `RestoreBehavior=Update` identity. The
+* Selection requires one matching SFR `RestoreBehavior=Update` identity. The
   board, chip, class, build and security domain must agree with supplied
   evidence. Staging's `--target` is a minimum, defaulting to 27.2. A declared
   `--current` adds a downgrade check and never counts as boot evidence.
@@ -464,12 +531,12 @@ a restore IPSW or an SFR OTA with a single manifest at the expected location.
   verifies the body signature. This requires the observed J313 format.
   Reopening a pinned bundle repeats the check. To require a particular pin,
   also give it to `verify --bundle DIR --signer-sha256 HEX`.
-* For restore images with release metadata, staging checks the two version
+* For IPSWs and OTAs with release metadata, staging checks the two version
   plists against the selected identity and preserves their original bytes
   along with `usr/standalone/bootcaches.plist`. All three must be present
   together. Unpersonalized output keeps them in `metadata/`. A personalized
   fixture includes them in `sfr-proposed/`. Reduced fixtures without these
-  files and SFR OTA rehearsals retain synthetic version files where needed.
+  files retain synthetic version files where needed.
   Check `ipsw_metadata` in the receipt to distinguish these cases.
 * An explicit `--output` must be a new directory under an existing parent.
   A private sibling holds the working copies. Files are synchronized and

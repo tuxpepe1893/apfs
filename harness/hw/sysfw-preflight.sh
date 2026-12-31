@@ -6,12 +6,14 @@ set -euo pipefail
 umask 077
 usage() {
     echo "Run as an ordinary user with one of these forms" >&2
-    echo "  $0 --latest [--inspect-archive] [--apticket FILE] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
+    echo "  $0 --latest [--ota | --inspect-archive] [--reference-ota] [--apticket FILE] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
     echo "  $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY [INSTALLED_IPSW]" >&2
     exit 2
 }
 (( EUID != 0 )) || usage
 latest=false
+ota=false
+reference_ota=false
 archive=(--offline)
 catalog=()
 ticket=()
@@ -25,13 +27,19 @@ if [[ ${1:-} == --latest ]]; then
     out=$PWD/sysfw-preflight-$(date -u +%Y%m%dT%H%M%SZ)-$$
     declare -A seen=()
     while (( $# )); do
-        if [[ $1 == --inspect-archive ]]; then
-            [[ ! ${seen[$1]+set} ]] || usage
-            seen[$1]=1
-            archive=("$1")
-            shift
-            continue
-        fi
+        case $1 in
+            --inspect-archive|--ota|--reference-ota)
+                [[ ! ${seen[$1]+set} ]] || usage
+                seen[$1]=1
+                case $1 in
+                    --inspect-archive) archive=("$1") ;;
+                    --ota) ota=true ;;
+                    --reference-ota) reference_ota=true ;;
+                esac
+                shift
+                continue
+                ;;
+        esac
         (( $# >= 2 )) || usage
         [[ -n $1 && -n $2 ]] || usage
         case $1 in
@@ -50,6 +58,8 @@ if [[ ${1:-} == --latest ]]; then
         seen[$1]=1
         shift 2
     done
+    if $reference_ota && [[ -n $reference ]]; then usage; fi
+    if $ota && [[ ${archive[0]} == --inspect-archive ]]; then usage; fi
     # A saved catalog forbids any public archive key-service requests.
     if (( ${#catalog[@]} )) && [[ ${archive[0]} == --inspect-archive ]]; then
         echo "--inspect-archive cannot fetch Apple archive keys with --offline-catalog" >&2
@@ -127,6 +137,19 @@ jq -r '.recovery_inspection.records[] | "Verified stored recovery files and seal
 board=$(jq -er '.board_id' "$out/before.json")
 chip=$(jq -er '.chip_id' "$out/before.json")
 current=$(jq -er '.sfr_current.version' "$out/before.json")
+if $ota || $reference_ota; then
+    jq -e '.board_id==38 and .chip_id==33027 and .product=="MacBookAir10,1" and
+           .device_class=="j313ap"' "$out/before.json" >/dev/null
+    getter=("$(dirname "$(realpath -e -- "$0")")/sysfw_ota.py" --cache-dir "$cache" --cli "$cli")
+    if (( ${#catalog[@]} )); then getter+=(--offline); fi
+fi
+if $reference_ota; then
+    installed_build=$(jq -er '.sfr_current.build' "$out/before.json")
+    echo "Checking Apple firmware update metadata for the installed $current ($installed_build)"
+    expect 0 "$out/installed-source.json" "${getter[@]}" --version "$current" --build "$installed_build"
+    reference=$(jq -er '.path' "$out/installed-source.json")
+    baseline=(--reference-ipsw "$reference")
+fi
 if $latest; then
     expect 0-or-3 "$out/check.json" "$cli" sysfw check --current "$current" \
         --chip-id "$chip" --board-id "$board" "${catalog[@]}" --json
@@ -158,9 +181,16 @@ jq -es '.[1].route == "linux-native" and .[1].plan_target_verdict == "below" and
     .[1].hardware_writes == false and .[1].sfr_current == .[0].sfr_current and
     .[1].boot_sfr_ticket_match == true' "$out"/{before,plan}.json >/dev/null
 identity=(--include-peripherals --board-id "$board" --chip-id "$chip" --current "$current" --target "$version")
-echo "Checking Apple restore image for $version ($build) from $current"
-expect 0 "$out/download.json" "$cli" sysfw download "${identity[@]}" "${catalog[@]}" --build "$build" --cache-dir "$cache" --json
-if $latest; then
+if $ota; then
+    echo "Checking Apple firmware update for $version ($build) from $current"
+    expect 0 "$out/download.json" "${getter[@]}" --version "$version" --build "$build"
+    jq -es '.[1].source == "apple-ota-boot" and .[0].product == .[1].product and
+        (.[0].release | {version,build}) == .[1].release' "$out"/{check,download}.json >/dev/null
+else
+    echo "Checking Apple restore image for $version ($build) from $current"
+    expect 0 "$out/download.json" "$cli" sysfw download "${identity[@]}" "${catalog[@]}" --build "$build" --cache-dir "$cache" --json
+fi
+if $latest && ! $ota; then
     jq -es '.[0].release == .[1].release and .[0].product == .[1].product' "$out"/{check,download}.json >/dev/null
 fi
 image=$(jq -er '.path' "$out/download.json")
@@ -174,11 +204,15 @@ if [[ -n $reference ]]; then
         (.reference.identical_sfr_metadata|length) == 3 and
         all(.reference.identical_sfr_metadata[]; . == true) and
         .reference.differs_from_current_ticket == [] and .reference.missing_current_digest == [] and
-        .reference.manifest_coverage.verified_payloads == (.reference.matches_current_ticket | length) and
+        .reference.manifest_coverage.verified_payloads ==
+            ((.reference.matches_current_ticket | length) + (.reference.manifest_coverage.additional_ota_objects | length)) and
         (.reference.manifest_coverage |
             .signed_objects == (.verified_payloads + (.manifest_only|length) + (.ambiguous|length) +
                                 (.unmatched|length) + (.entries_without_digest|length)))
     ' "$out/preview.json" >/dev/null
+    if $reference_ota; then
+        jq -e '.reference.manifest_coverage | .unmatched == [] and .ambiguous == []' "$out/preview.json" >/dev/null
+    fi
     echo "Verified the live boot manifest, IFW, NEFW, SEP and SFR metadata against $current"
     jq '.reference.manifest_coverage | .manifest_only |= length' "$out/preview.json"
 fi

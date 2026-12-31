@@ -429,6 +429,19 @@ pub fn parse_any(bytes: &[u8]) -> Result<Value, Error> {
     }
 }
 
+/// Apple's universal OTA boot manifests share large numbers of dictionary
+/// keys. The two 26B131/26C91 files use about 5.4 times their encoded size
+/// under our object accounting. Keep the ordinary cap for small inputs,
+/// and bound this exception to the OTA BuildManifest reader.
+pub(crate) fn parse_ota_manifest(bytes: &[u8]) -> Result<Value, Error> {
+    if bytes.starts_with(b"bplist00") {
+        let budget = bytes.len().saturating_mul(8).clamp(binary::BUDGET, 64 << 20);
+        binary::parse_bounded(bytes, budget)
+    } else {
+        parse(bytes)
+    }
+}
+
 /// Binary property lists (`bplist00`), read only, with every offset and
 /// count bounds-checked and nesting limited, so a damaged file is refused.
 mod binary {
@@ -454,6 +467,10 @@ mod binary {
     }
 
     pub fn parse(buf: &[u8]) -> Result<Value, Error> {
+        parse_bounded(buf, BUDGET)
+    }
+
+    pub(super) fn parse_bounded(buf: &[u8], budget: usize) -> Result<Value, Error> {
         if buf.len() < 8 + 32 {
             return Err(bad("binary plist too short"));
         }
@@ -490,7 +507,7 @@ mod binary {
             buf: &buf[..table],
             offsets,
             ref_size,
-            budget: std::cell::Cell::new(BUDGET),
+            budget: std::cell::Cell::new(budget),
         };
         r.object(top as usize, 0)
     }
@@ -669,6 +686,7 @@ pub(crate) mod tests {
         let bomb = shared_refs_bplist(5, 65536);
         assert!(bomb.len() < 70_000);
         let e = parse_any(&bomb).expect_err("refused");
+        assert!(parse_ota_manifest(&bomb).expect_err("refused").to_string().contains("decoding budget"));
         assert!(e.to_string().contains("decoding budget"), "{e}");
         // Many tiny shared nodes are charged too.
         let wide = shared_refs_bplist(8, 1);

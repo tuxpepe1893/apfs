@@ -36,7 +36,9 @@ Mounting and writing
   create/delete, snapshot management). Point them at images or disposable
   disks. Tests of [boot stub changes](docs/stub-updates.md) use images.
 - **System firmware (`aurora-stub sysfw`)** supports [read-only inspection,
-  verified downloads and offline staging](docs/sysfw-upgrade.md). The
+  verified downloads and offline staging](docs/sysfw-upgrade.md). On J313,
+  `harness/hw/sysfw-preflight.sh --latest --ota --reference-ota` compares
+  Apple Software Update firmware with the installed release. The
   [ARM64 VM tests](harness/vm/sysfw/README.md) use an M1 MacBook Air profile.
   Read-only checks also ran on a physical M1 MacBook Air (J313). Live firmware
   installation is disabled.

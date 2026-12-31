@@ -322,8 +322,21 @@ fn separates_verified_payloads_from_unread_or_ambiguous_manifest_digests() {
                 ("ftap".into(), None),
                 ("iBSS".into(), Some(vec![6; 48])),
             ],
+            &BTreeMap::new(),
         )
         .unwrap();
+    let mut extra = BTreeMap::from([("rdtr".into(), ("RestoreDeviceTree".into(), [4; 48]))]);
+    let verified = report.coverage(&[], &[], &extra).unwrap();
+    assert_eq!(verified.get("verified_payloads"), Some(&J::Int(1)));
+    assert_eq!(
+        verified
+            .get("additional_ota_objects")
+            .unwrap()
+            .str_field("rdtr"),
+        Some("RestoreDeviceTree")
+    );
+    extra.get_mut("rdtr").unwrap().1[0] ^= 1;
+    assert!(report.coverage(&[], &[], &extra).is_err());
     assert_eq!(observed.get("signed_objects"), Some(&J::Int(7)));
     assert_eq!(observed.get("verified_payloads"), Some(&J::Int(0)));
     let declared = observed.get("manifest_only").unwrap();
