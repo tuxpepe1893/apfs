@@ -51,7 +51,7 @@ fn interrupted_stage_hypothetical_handoff_and_rollback_are_distinct() {
     let original_isc = fs::read(&fx.isc_path).unwrap();
     let original_ean = fs::read(&fx.ean_path).unwrap();
     let mut args = ean_stage_args(&fx);
-    fs::write(args.adt.as_ref().unwrap(), synthetic_nor_adt()).unwrap();
+    fs::write(args.adt.as_ref().unwrap(), synthetic_nor_profile(true)).unwrap();
     let out = dir.join("staged");
     args.output = Some(out.clone());
     args.stage_isc_image = args.isc.clone();
@@ -59,6 +59,18 @@ fn interrupted_stage_hypothetical_handoff_and_rollback_are_distinct() {
     let receipt = bundle::verify(&out).unwrap();
     assert_eq!(receipt.str_field("device_class"), Some("j313ap"));
     assert_eq!(receipt.str_field("boot_backend"), Some("spi-nor"));
+    assert_eq!(receipt.get("nor_slot_model"), Some(&nor::slot_model()));
+    for object in ["LLB", "ANS"] {
+        assert!(out.join(format!("nor/{object}.img4")).is_file());
+    }
+    for object in ["DeviceTree", "iBoot", "iBootData"] {
+        assert!(out.join(format!("boot-objects/{object}.img4")).is_file());
+        assert!(!out.join(format!("nor/{object}.img4")).exists());
+    }
+    let mut bad = receipt.clone();
+    let fields = bad.as_object_mut().unwrap();
+    fields.remove("nor_slot_model");
+    assert!(nor::check_model(&bad).is_err());
     let staged_isc = out.join("fixtures/isc.img");
     let staged_ean = out.join("fixtures/ean.img");
 

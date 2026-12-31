@@ -12,7 +12,21 @@ use std::collections::BTreeMap;
 
 const PAGE: usize = 4096;
 const DIRECTORY: usize = 128 * 1024;
-const SLOT: usize = 2 * 1024 * 1024;
+pub(crate) const SLOT: usize = 2 * 1024 * 1024;
+pub(crate) const J313_REGIONS: [NorRegion; 3] = [
+    NorRegion {
+        start: 0,
+        size: DIRECTORY as u32,
+    },
+    NorRegion {
+        start: DIRECTORY as u32,
+        size: SLOT as u32,
+    },
+    NorRegion {
+        start: (DIRECTORY + SLOT) as u32,
+        size: SLOT as u32,
+    },
+];
 const END: usize = DIRECTORY + 2 * SLOT;
 
 #[derive(Debug)]
@@ -135,22 +149,8 @@ fn layout(f: &Facts) -> Result<()> {
     let Some(adt) = &f.adt_storage else {
         refuse!("missing live ADT")
     };
-    let expected = [
-        NorRegion {
-            start: 0,
-            size: DIRECTORY as u32,
-        },
-        NorRegion {
-            start: DIRECTORY as u32,
-            size: SLOT as u32,
-        },
-        NorRegion {
-            start: (DIRECTORY + SLOT) as u32,
-            size: SLOT as u32,
-        },
-    ];
     if !matches!(adt.boot_backend(), super::BootBackend::SpiNor(n) if n.has_syscfg && n.has_anvram)
-        || adt.nor_regions != expected
+        || adt.nor_regions != J313_REGIONS
         || adt.device_class.as_deref() != Some("j313ap")
         || f.identity != Some((0x26, 0x8103))
     {

@@ -9,13 +9,14 @@
 //! only unpersonalized payloads.
 //!
 //! Backend models use the ADT and image metadata. EAN replacements keep a
-//! verified fallback. NOR extents bound aggregate size only. NAND descriptors
+//! verified fallback. Observed J313 NOR extents bound a single slot. NAND descriptors
 //! are for inspection only. All fixture changes go to private copies that
 //! are read back before publishing a single directory. No device writer,
 //! startup selection, nonce mutation or boot transition is implemented here.
 
 pub mod bundle;
 mod metadata;
+mod nor;
 mod peripheral;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1566,16 +1567,15 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
                 }
             }
             BootBackend::SpiNor(fw) => {
-                // Aggregate size is only a necessary condition. The map alone
-                // cannot identify a safe slot or a candidate-header layout.
-                let required: u64 = components
-                    .iter()
-                    .filter(|c| c.role == ComponentRole::PrimaryBoot)
-                    .map(|c| c.stitched_img4.as_ref().unwrap_or(&c.raw_bytes).len() as u64)
-                    .sum();
-                if required > fw.bytes {
-                    refuse!("primary boot payloads exceed the disjoint ADT firmware regions");
+                let j313 = nor::is_j313(&device_class, board_id, chip_id)?;
+                if j313
+                    && (adt.nor_regions != sysfw::nor::J313_REGIONS
+                        || !fw.has_syscfg
+                        || !fw.has_anvram)
+                {
+                    refuse!("unexpected J313 NOR layout");
                 }
+                nor::check_size(j313, fw.bytes, &components)?;
                 nor_regions = adt.nor_regions.clone();
             }
             BootBackend::Unknown => {}
@@ -2186,6 +2186,9 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
             })
             .collect();
         root.insert("nor_regions".into(), JsonValue::Array(regs));
+        if prep.device_class.eq_ignore_ascii_case("j313ap") {
+            root.insert("nor_slot_model".into(), nor::slot_model());
+        }
     }
 
     let comp_arr: Vec<JsonValue> = prep

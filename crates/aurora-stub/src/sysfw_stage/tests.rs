@@ -333,12 +333,20 @@ fn synthetic_nand_adt() -> Vec<u8> {
 }
 
 fn synthetic_nor_adt() -> Vec<u8> {
+    synthetic_nor_profile(false)
+}
+
+fn synthetic_nor_profile(j313: bool) -> Vec<u8> {
     let ns = ns_bytes(&[
         (1, 0x01, 0),
         (2, 0x08, 0x300),
         (3, sysfw::ANS_NS_EAN, 0x8000),
     ]);
-    let fw = nor_regs(&[(0, 0x20000), (0x20000, 0x2c0000), (0x2e0000, 0x2c0000)]);
+    let fw = if j313 {
+        nor_regs(&[(0, 0x20000), (0x20000, 0x200000), (0x220000, 0x200000)])
+    } else {
+        nor_regs(&[(0, 0x20000), (0x20000, 0x2c0000), (0x2e0000, 0x2c0000)])
+    };
     let syscfg = nor_regs(&[(0x5a0000, 0x40000)]);
     let anvram = nor_regs(&[(0x600000, 0x100000)]);
     build_adt_node(
@@ -466,27 +474,45 @@ fn build_for_device(
     ota_layout: bool,
     (board, chip, class): (u64, u64, &str),
 ) -> FixtureSet {
-    let llb = im4p(b"illb", b"new-llb-boot-payload");
-    let ean_fw = im4p(b"ibot", b"new-ean-iboot-payload");
-    let nefw = im4p(b"logo", b"new-nonessential-logo");
-    let sep = im4p(b"sepi", b"new-sep-os-firmware");
-
-    let d_llb = sha384(&llb);
-    let d_ean = sha384(&ean_fw);
-    let d_nefw = sha384(&nefw);
-    let d_sep = sha384(&sep);
-
-    let entry = |path: &str, digest: &[u8; 48], flag: Option<&str>| -> PlistValue {
-        let mut info = vec![("Path".into(), PlistValue::String(path.into()))];
-        if let Some(f) = flag {
-            info.push((f.into(), PlistValue::Bool(true)));
+    let mut items = vec![
+        ("LLB", b"illb", "IsFirmwarePayload"),
+        ("AppleLogo", b"logo", "IsiBootNonEssentialFirmware"),
+        ("SEP", b"sepi", ""),
+    ];
+    if class == "j313ap" {
+        items.extend([
+            ("ANS", b"ansf", "IsFirmwarePayload"),
+            ("iBoot", b"ibot", "IsFirmwarePayload"),
+            ("iBootData", b"ibdt", "IsFirmwarePayload"),
+            ("DeviceTree", b"dtre", "IsFirmwarePayload"),
+            ("DCP", b"dcpf", "IsiBootEANFirmware"),
+        ]);
+    } else {
+        items.push(("iBoot", b"ibot", "IsiBootEANFirmware"));
+    }
+    let pfx = if ota_layout { "AssetData/boot/" } else { "" };
+    let mut files = vec![];
+    let mut manifest = vec![];
+    let mut digests = vec![];
+    for (name, tag, flag) in items {
+        let payload = im4p(tag, format!("new-{name}-payload").as_bytes());
+        let digest = sha384(&payload);
+        let path = format!("Firmware/all_flash/{name}.fixture.RELEASE.im4p");
+        let mut info = vec![("Path".into(), PlistValue::String(path.clone()))];
+        if !flag.is_empty() {
+            info.push((flag.into(), PlistValue::Bool(true)));
         }
-        PlistValue::Dict(vec![
-            ("Digest".into(), PlistValue::Data(digest.to_vec())),
-            ("Trusted".into(), PlistValue::Bool(true)),
-            ("Info".into(), PlistValue::Dict(info)),
-        ])
-    };
+        manifest.push((
+            name.into(),
+            PlistValue::Dict(vec![
+                ("Digest".into(), PlistValue::Data(digest.to_vec())),
+                ("Trusted".into(), PlistValue::Bool(true)),
+                ("Info".into(), PlistValue::Dict(info)),
+            ]),
+        ));
+        files.push((format!("{pfx}{path}"), payload));
+        digests.push((tag, digest));
+    }
 
     let manifest_plist = PlistValue::Dict(vec![
         ("ProductVersion".into(), PlistValue::String(version.into())),
@@ -532,60 +558,19 @@ fn build_for_device(
                         ("DeviceClass".into(), PlistValue::String(class.into())),
                     ]),
                 ),
-                (
-                    "Manifest".into(),
-                    PlistValue::Dict(vec![
-                        (
-                            "LLB".into(),
-                            entry(
-                                "Firmware/all_flash/LLB.fixture.RELEASE.im4p",
-                                &d_llb,
-                                Some("IsFirmwarePayload"),
-                            ),
-                        ),
-                        (
-                            "iBoot".into(),
-                            entry(
-                                "Firmware/all_flash/iBoot.fixture.RELEASE.im4p",
-                                &d_ean,
-                                Some("IsiBootEANFirmware"),
-                            ),
-                        ),
-                        (
-                            "AppleLogo".into(),
-                            entry(
-                                "Firmware/all_flash/applelogo.im4p",
-                                &d_nefw,
-                                Some("IsiBootNonEssentialFirmware"),
-                            ),
-                        ),
-                        (
-                            "SEP".into(),
-                            entry(
-                                "Firmware/all_flash/sep-firmware.fixture.RELEASE.im4p",
-                                &d_sep,
-                                None,
-                            ),
-                        ),
-                    ]),
-                ),
+                ("Manifest".into(), PlistValue::Dict(manifest)),
             ])]),
         ),
     ]);
-    let manifest_bytes = plist::to_xml(&manifest_plist);
-    let pfx = if ota_layout { "AssetData/boot/" } else { "" };
-    let bm_path = format!("{pfx}BuildManifest.plist");
-    let p_llb = format!("{pfx}Firmware/all_flash/LLB.fixture.RELEASE.im4p");
-    let p_ean = format!("{pfx}Firmware/all_flash/iBoot.fixture.RELEASE.im4p");
-    let p_nefw = format!("{pfx}Firmware/all_flash/applelogo.im4p");
-    let p_sep = format!("{pfx}Firmware/all_flash/sep-firmware.fixture.RELEASE.im4p");
-    let zip_bytes = build_zip(&[
-        (bm_path.as_str(), &manifest_bytes, 0),
-        (p_llb.as_str(), &llb, 0),
-        (p_ean.as_str(), &ean_fw, 0),
-        (p_nefw.as_str(), &nefw, 0),
-        (p_sep.as_str(), &sep, 0),
-    ]);
+    files.push((
+        format!("{pfx}BuildManifest.plist"),
+        plist::to_xml(&manifest_plist),
+    ));
+    let members: Vec<_> = files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice(), 0))
+        .collect();
+    let zip_bytes = build_zip(&members);
     let ipsw_path = dir.join("test.ipsw");
     fs::write(&ipsw_path, zip_bytes).unwrap();
 
@@ -614,12 +599,7 @@ fn build_for_device(
             (b"CPRO", boolean(true)),
             (b"CSEC", boolean(true)),
         ],
-        &[
-            (b"illb", d_llb),
-            (b"ibot", d_ean),
-            (b"logo", d_nefw),
-            (b"sepi", d_sep),
-        ],
+        &digests,
     );
     let ticket_path = dir.join("new.im4m");
     fs::write(&ticket_path, &new_ticket).unwrap();
@@ -1595,4 +1575,41 @@ fn ean_layout_is_independent_of_dictionary_order() {
     assert!(ordered_ean(&order, [a, a, b].into_iter()).is_err());
     assert!(ordered_ean(&order[..1], [a, b].into_iter()).is_err());
     assert!(ordered_ean(&["dcpf".into(), "dcpf".into()], [a, b].into_iter()).is_err());
+}
+
+#[test]
+fn j313_primary_pair_uses_one_slot_and_preserves_boot_objects() {
+    let dir = tmp_dir("j313-slot");
+    let fx = build_for_device(&dir, "27.3.1", "26C91", false, (0x26, 0x8103, "j313ap"));
+    let args = ean_stage_args(&fx);
+    let adt = args.adt.as_ref().unwrap();
+    fs::write(adt, synthetic_nor_adt()).unwrap();
+    assert!(
+        matches!(prepare_stage(&args), Err(crate::Error::Refused(msg)) if msg.contains("J313 NOR layout"))
+    );
+    fs::write(adt, synthetic_nor_profile(true)).unwrap();
+    let mut prep = prepare_stage(&args).unwrap();
+    let aggregate = 0x420000;
+    let check = |items: &[VerifiedComponent]| nor::check_size(true, aggregate, items);
+    check(&prep.components).unwrap();
+    let component = |name: &str| {
+        prep.components
+            .iter()
+            .position(|c| c.manifest_key == name)
+            .unwrap()
+    };
+    let tree = component("DeviceTree");
+    let ans = component("ANS");
+    let llb = component("LLB");
+    prep.components[tree].stitched_img4 = Some(vec![0; 0x300000]);
+    check(&prep.components).unwrap();
+    let occupied = prep.components[llb].stitched_img4.as_ref().unwrap().len();
+    prep.components[ans].stitched_img4 = Some(vec![0; 0x200000 - occupied]);
+    assert!(check(&prep.components).is_err());
+    prep.components[ans].stitched_img4 = None;
+    prep.components[ans].tag = Some(*b"illb");
+    assert!(check(&prep.components).is_err());
+    prep.components.remove(ans);
+    assert!(check(&prep.components).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }

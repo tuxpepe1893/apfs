@@ -55,6 +55,7 @@ fn artifact_name(rel: &str) -> Result<()> {
         _ => {
             let Some(key) = rel
                 .strip_prefix("nor/")
+                .or_else(|| rel.strip_prefix("boot-objects/"))
                 .or_else(|| rel.strip_prefix("fud/"))
                 .and_then(|s| s.strip_suffix(".img4"))
                 .or_else(|| {
@@ -262,6 +263,7 @@ pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Res
         write("nand/snap-desc.bin", &nand.descriptor)?;
     }
     if prep.personalized && !prep.nor_regions.is_empty() {
+        let j313 = super::nor::is_j313(&prep.device_class, prep.board_id, prep.chip_id)?;
         for c in prep
             .components
             .iter()
@@ -271,7 +273,8 @@ pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Res
                 .stitched_img4
                 .as_deref()
                 .ok_or_else(|| Error::Refused("missing stitched primary IMG4".into()))?;
-            write(&format!("nor/{}.img4", c.manifest_key), bytes)?;
+            let dir = super::nor::primary_dir(j313, &c.manifest_key, super::tag_name(c)?)?;
+            write(&format!("{dir}/{}.img4", c.manifest_key), bytes)?;
         }
     }
     for (rel, source) in [
@@ -369,6 +372,8 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
     let mut required = BTreeSet::new();
     let mut keys = BTreeSet::new();
     let mut roles = BTreeSet::new();
+    let j313 = super::nor::check_model(plan)?;
+    let mut nor_tags = BTreeSet::new();
     for c in components {
         let (Some(key), Some(role)) = (c.str_field("key"), c.str_field("role")) else {
             refuse!("missing component key or role");
@@ -385,9 +390,20 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
             required.insert(format!("payloads/{key}.im4p"));
         } else if role == ComponentRole::FirmwareUpdate.as_str() {
             required.insert(format!("fud/{key}.img4"));
-        } else if plan.get("nor_regions").is_some() && role == ComponentRole::PrimaryBoot.as_str() {
-            required.insert(format!("nor/{key}.img4"));
         }
+        if plan.get("nor_regions").is_some() && role == ComponentRole::PrimaryBoot.as_str() {
+            let tag = c.str_field("im4p_tag").unwrap_or_default();
+            let dir = super::nor::primary_dir(j313, key, tag)?;
+            if dir == "nor" {
+                nor_tags.insert(tag);
+            }
+            if personalized {
+                required.insert(format!("{dir}/{key}.img4"));
+            }
+        }
+    }
+    if j313 && nor_tags != BTreeSet::from(["illb", "ansf"]) {
+        refuse!("missing J313 NOR pair in staging plan");
     }
     if let Some(packages) = plan.get("peripheral_checks") {
         let Some(packages) = packages.as_object() else {

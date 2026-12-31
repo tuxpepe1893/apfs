@@ -32,7 +32,7 @@ def cached_update(archive):
     components = {}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as image:
-        for name, tag in (("LLB", "illb"), ("SEP", "sepi"), ("ANE", "anef")):
+        for name, tag in (("LLB", "illb"), ("ANS", "ansf"), ("SEP", "sepi"), ("ANE", "anef")):
             # Short DER sequence with three IA5 strings and a three-byte octet
             # string. The test payloads have the same size but different hashes.
             body = b"\x16\x04IM4P\x16\x04" + tag.encode() + b"\x16\x04test\x04\x03" + name.encode()
@@ -43,6 +43,7 @@ def cached_update(archive):
                 "Info": {"Path": path, "Img4PayloadType": tag},
                 "Digest": hashlib.sha384(payload).digest(),
             }
+        components["ANS"]["Info"]["IsFirmwarePayload"] = True
         components["ANE"]["Info"]["IsFUDFirmware"] = True
         # The Timer digest covers rkos only. The restore entry goes first
         # and uses other bytes to catch selection by directory position.
@@ -93,12 +94,13 @@ def j313_adt(populated):
             data += value + bytes(-len(value) % 4)
         return data + b"".join(children)
 
-    # Restore trees have empty reg properties. These example extents exercise
-    # the populated case only. They are never used to address a physical chip.
-    ranges = [("firmware", 0, 0x600000), ("syscfg", 0x600000, 0x100000),
-              ("anvram", 0x700000, 0x100000)]
-    parts = [node(name, reg=struct.pack("<II", start, size) if populated else b"")
-             for name, start, size in ranges]
+    # The synthetic tree models the J313 firmware map without any chip
+    # contents. Restore trees can have empty reg properties instead.
+    parts = [node("firmware", reg=struct.pack("<6I", 0, 0x20000, 0x20000, 0x200000,
+                                              0x220000, 0x200000) if populated else b"")]
+    parts += [node(name, reg=struct.pack("<II", start, size) if populated else b"")
+              for name, start, size in [("syscfg", 0x600000, 0x100000),
+                                        ("anvram", 0x700000, 0x100000)]]
     spi = node("spi1", [node("spinor", parts)])
     ans = node("ans", namespaces=struct.pack("<9I", 1, 1, 0, 2, 8, 0x300, 3, 0xd, 0x8000))
     defaults = node("defaults", **{"ean-storage-present": b""})

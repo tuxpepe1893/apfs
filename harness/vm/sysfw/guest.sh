@@ -80,7 +80,7 @@ if [[ -f /phram.sha256 ]]; then
     sha256sum --check phram.sha256
     cat phram.sha256 >>fixtures.sha256
     status_query+=' and .product == "MacBookAir10,1" and .device_class == "j313ap" and
-        .boot_backend == "spi-nor" and .boot_region_bytes == 6291456 and
+        .boot_backend == "spi-nor" and .boot_region_bytes == 4325376 and
         .ean_nsid == 3 and .ean_bytes == 134217728'
     if [[ -e /sys/firmware/apple/adt ]]; then
         echo "Checking guest sysfs ADT precedence"
@@ -113,7 +113,7 @@ snapshot=(--fixture-root /snapshot --adt /fixtures/synthetic-nor.adt)
 check_json 2 '.action == "error" and (.error | contains("--inspect-nor"))' \
     status --fixture-root /snapshot --inspect-nor --isc /fixtures/j313.adt --disk /fixtures/j313.adt
 check_json 3 '.soc == "t8103" and .board == "j313" and .verdict == "below" and
-    .installed == "27.2" and .boot_region_bytes == 6291456 and .nor_writable == false' \
+    .installed == "27.2" and .boot_region_bytes == 4325376 and .nor_writable == false' \
     status "${snapshot[@]}" --target 27.3.1
 check_json 3 '.route == "macos-update" and .verdict == "below" and (.steps | length > 0)' \
     plan "${snapshot[@]}" --route macos-update --target 27.3.1 --offline
@@ -136,11 +136,11 @@ pin=$(sha256sum "$ipsw")
 pin=${pin%% *}
 printf -v wrong_pin '%064d' 0
 download=(download "${catalog[@]}" "${device[@]}" --cache-dir /cache)
-check_json 0 '.reused == true and .manifest_checked == true and .payload_digests_checked == 2 and
+check_json 0 '.reused == true and .manifest_checked == true and .payload_digests_checked == 3 and
     .sha256_pin_matched == true and .apple_signature_verified == false and
     .installation_authorized == false' "${download[@]}" --current 27.2.1 --sha256 "$pin"
 [[ $(jq -r .path result.json) == "$ipsw" && $(jq -r .sha256 result.json) == "$pin" ]]
-check_json 0 '.reused == true and .payload_digests_checked == 3' \
+check_json 0 '.reused == true and .payload_digests_checked == 4' \
     "${download[@]}" --include-fud --current 27.2.1 --sha256 "$pin"
 check_json 1 '.action == "error" and (.error | contains("SHA-256"))' \
     "${download[@]}" --current 27.2.1 --sha256 "$wrong_pin"
@@ -151,19 +151,21 @@ candidate=(upgrade --dry-run --offline --ipsw "$ipsw" "${snapshot[@]}" --target 
 check_json 2 '.action == "error" and (.error | contains("--reference-ipsw"))' \
     "${candidate[@]}" --reference-ipsw "$ipsw"
 check_json 6 '.hardware_writes == false and .candidate.published == false and
+    .candidate.nor_slot_model.payload_order == ["illb","ansf"] and
+    .candidate.nor_slot_model.slot_bytes == 2097152 and
     .candidate.ipsw_build == "26C91" and .candidate.device_class == "j313ap" and
-    (.candidate.components | length == 2) and .live_commit_ready == false' "${candidate[@]}" --build 26C91
+    (.candidate.components | length == 3) and .live_commit_ready == false' "${candidate[@]}" --build 26C91
 check_json 6 '.hardware_writes == false and .candidate.unselected_manifest_keys == ["Timer,RTKitOS,1"] and
-    (.candidate.components | length == 3) and
+    (.candidate.components | length == 4) and
     any(.candidate.components[]; .key == "ANE" and .role == "fud-im4p")' "${candidate[@]}" --include-fud
 check_json 1 '.action == "error" and (.error | contains("requested release"))' "${candidate[@]}" --build 26C92
 
-stage=(stage --offline --ipsw "$ipsw" --device-class j313ap "${device[@]}" --adt /fixtures/j313.adt)
+stage=(stage --offline --ipsw "$ipsw" --device-class j313ap "${device[@]}" --adt /fixtures/synthetic-nor.adt)
 check_json 2 '.action == "error" and .exit_code == 2' "${stage[@]}" --dry-run --output /tmp/preview
 [[ ! -e /tmp/preview && ! -L /tmp/preview ]]
 bundle=/tmp/rehearsal
 check_json 4 '.published == true and .live_commit_ready == false and
-    .installation_authorized == false and (.components | length == 2) and
+    .installation_authorized == false and (.components | length == 3) and
     .unselected_manifest_keys == ["ANE","Timer,RTKitOS,1"] and
     all(.components[]; .manifest_digest_ok == true and .ticket_digest_ok == false)' \
     "${stage[@]}" --output "$bundle"
@@ -175,9 +177,9 @@ check_json 1 '.action == "error" and (.error|contains("--signer-sha256"))' \
 check_json 0 '.artifacts_verified == true and .plan.device_class == "j313ap"' history --bundle "$bundle"
 check_json 0 '.artifacts_verified == true and .recovery_performed == false' recover --bundle "$bundle"
 
-check_json 4 '.published == true and (.components | length == 3)' \
+check_json 4 '.published == true and (.components | length == 4)' \
     "${stage[@]}" --include-fud --output /tmp/expanded
-check_json 0 '.artifacts_verified == true and (.plan.artifacts | length == 3)' \
+check_json 0 '.artifacts_verified == true and (.plan.artifacts | length == 4)' \
     verify --bundle /tmp/expanded
 cat /tmp/expanded/payloads/SEP.im4p >/tmp/expanded/payloads/ANE.im4p
 check_json 1 '.action == "error" and (.error | contains("checksum mismatch"))' verify --bundle /tmp/expanded
@@ -189,7 +191,7 @@ check_json 0 '.peripheral_checks["Timer,RTKitOS,1"].checked == "rkos" and
 check_json 6 '.candidate.unselected_manifest_keys == [] and .hardware_writes == false' \
     "${candidate[@]}" --include-peripherals
 check_json 2 '.action == "error"' "${stage[@]}" --include-fud --include-peripherals
-check_json 4 '.published == true and (.artifacts | length == 4)' \
+check_json 4 '.published == true and (.artifacts | length == 5)' \
     "${stage[@]}" --include-peripherals --output /tmp/peripherals
 check_json 0 '.artifacts_verified == true' verify --bundle /tmp/peripherals
 timer=/tmp/peripherals/peripherals/Timer,RTKitOS,1.rkos
@@ -216,6 +218,9 @@ if [[ -f /fixtures/restore.ipsw ]]; then
         (.components | type == "array" and length > 0)' \
         stage --dry-run --ipsw /fixtures/restore.ipsw --device-class j313ap "${device[@]}" "${adt[@]}"
     jq -Mc '{ipsw_version,ipsw_build,components:(.components | length)}' result.json
+    check_json 4 '.nor_slot_model.payload_order == ["illb","ansf"] and
+        .nor_slot_model.restore_records_included == false and .nor_slot_model.personalized_fit == null' \
+        stage --dry-run --ipsw /fixtures/restore.ipsw --device-class j313ap "${device[@]}" --adt /fixtures/synthetic-nor.adt
 fi
 sha256sum --check fixtures.sha256
 echo SYSFW_VM_PASS

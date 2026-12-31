@@ -80,6 +80,9 @@ jq -es '
     $stage.peripheral_checks == $download.peripheral_checks and
     $stage.unselected_manifest_keys == $preview.candidate.unselected_manifest_keys and
     (($preview.candidate.storage_comparison.unmapped_tags - ($stage.declared_boot_paths|keys))|length) == 0 and
+    $preview.candidate.nor_slot_model.payload_order == ["illb","ansf"] and
+    $preview.candidate.nor_slot_model.slot_bytes == $before.nor_inspection.slot_bytes and
+    $preview.candidate.nor_slot_model.restore_records_included == false and
     $preview.candidate.storage_comparison != null and $verify.artifacts_verified == true and
     $stage.published == true and $stage.hardware_writes == false and $preview.hardware_writes == false
 ' "$out"/{before,download,preview,stage,verify}.json >/dev/null

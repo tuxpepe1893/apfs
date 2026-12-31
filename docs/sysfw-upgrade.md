@@ -133,8 +133,14 @@ the inspected NOR pair. They stay in the rehearsal and appear under
 `bless2.BootObjects` dictionary. A path is not evidence of an installed
 object or a request to write it. The space comparison
 uses one region and excludes ticket and restore overhead. A positive margin
-does not establish personalized fit. The existing offline `nor/*.img4`
-artifacts lack fresh restore records and cannot be flashed.
+does not establish personalized fit. When a J313 ADT supplies the observed map, staging requires both LLB and
+ANS, in that order in the slot model. Only those two objects count against
+the 2 MiB slot limit. With a supplied ticket the corresponding rehearsal
+files go in `nor/`. DeviceTree, iBoot and iBootData go in `boot-objects/`.
+Unknown primary objects or a different J313 SPI layout stop staging.
+Reopening the bundle rechecks the model and file placement. Neither the
+unpersonalized nor the ticket-bearing rehearsal includes fresh restore
+records or a flashable NOR image.
 
 ## Inventory and release selection
 
