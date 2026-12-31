@@ -455,6 +455,28 @@ pub fn build_ean_inner_bundle(
     Ok(out)
 }
 
+fn primary_snapshot(
+    components: &[VerifiedComponent],
+    capacity: Option<u64>,
+) -> Result<NandSnapshotBundle> {
+    let mut images = Vec::new();
+    for c in components.iter().filter(|c| {
+        matches!(
+            c.role,
+            ComponentRole::PrimaryBoot | ComponentRole::SecondaryBoot
+        )
+    }) {
+        let Some(bytes) = c.stitched_img4.as_deref() else {
+            refuse!("missing personalized NAND object");
+        };
+        if images.len() >= NAND_DESC_MAX_IMAGES {
+            refuse!("too many NAND images")
+        }
+        images.push(((images.len() + 1) as u8, bytes));
+    }
+    build_nand_snapshot(&images, capacity)
+}
+
 /// Build the PCIe NAND (`0x0e`) combined image stream (each image padded to
 /// 16 KiB) and the 4 KiB-padded v1 host snapshot descriptor (272-byte structure).
 pub fn build_nand_snapshot(
@@ -1571,22 +1593,8 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
                         "a NAND fixture needs a known 0x0e capacity and combined-image support in the ADT"
                     );
                 }
-                let primary: Vec<(u8, &[u8])> = components
-                    .iter()
-                    .filter(|c| {
-                        matches!(
-                            c.role,
-                            ComponentRole::PrimaryBoot | ComponentRole::SecondaryBoot
-                        )
-                    })
-                    .enumerate()
-                    .filter_map(|(i, c)| {
-                        let bytes = c.stitched_img4.as_deref()?;
-                        Some(((i + 1) as u8, bytes))
-                    })
-                    .collect();
-                if !primary.is_empty() {
-                    nand_snapshot = Some(build_nand_snapshot(&primary, fw_bytes)?);
+                if apticket_bytes.is_some() {
+                    nand_snapshot = Some(primary_snapshot(&components, fw_bytes)?);
                 }
             }
             BootBackend::SpiNor(fw) => {

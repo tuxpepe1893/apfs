@@ -112,6 +112,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--inspect-nor",
             "--inspect-recovery",
             "--ipsw",
+            "--include-peripherals",
             "--include-fud",
             "--offline",
             "--json",
@@ -645,6 +646,13 @@ fn inspect_bundle(a: &Args, action: &str, path: &Path) -> Result<u8> {
     {
         refuse!("staging receipt does not match the requested release");
     }
+    if let Some(source) = a.ipsw.as_deref() {
+        let count = stage::bundle::against_ipsw(path, &plan, source, a.sysfw_selection)?;
+        root.insert("source_artifacts_verified".into(), J::Int(count as i64));
+        if !a.json {
+            println!("Reconstructed {count} firmware artifacts from the local archive");
+        }
+    }
     root.insert("exit_code".into(), J::Int(0));
     let advice =
         "Rehearsal only. Keep the unchanged source images. Retry from them into a new directory.";
@@ -736,7 +744,19 @@ pub fn run(a: Args) -> Result<u8> {
             "--inspect-nor requires live --isc and --disk, and --dry-run for upgrade",
         ));
     }
-    if action == "verify"
+    if action == "verify" && a.bundle.is_some() {
+        if a.ipsw.as_ref().is_some_and(|p| p.contains("://"))
+            || (a.ipsw.is_none() && (a.sysfw_selection != stage::Selection::Core || a.offline))
+        {
+            return Err(usage(
+                "source verification needs --bundle and a local --ipsw",
+            ));
+        }
+    } else if action == "verify" && a.sysfw_selection == stage::Selection::Peripherals {
+        return Err(usage(
+            "verify --include-peripherals requires --bundle and a local --ipsw",
+        ));
+    } else if action == "verify"
         && (a.ipsw.is_some() || a.sysfw_selection != stage::Selection::Core || a.offline)
         && (!a.inspect_nor || a.ipsw.as_deref().is_none_or(|p| p.contains("://")))
     {

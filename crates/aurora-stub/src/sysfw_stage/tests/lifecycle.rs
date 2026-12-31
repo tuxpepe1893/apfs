@@ -57,6 +57,10 @@ fn interrupted_stage_hypothetical_handoff_and_rollback_are_distinct() {
     args.stage_isc_image = args.isc.clone();
     assert_eq!(run(&args).unwrap(), Verdict::Below);
     let receipt = bundle::verify(&out).unwrap();
+    assert_eq!(
+        bundle::against_ipsw(&out, &receipt, &args.ipsw, Selection::Core).unwrap(),
+        receipt.get("artifacts").unwrap().as_array().unwrap().len() - 2
+    );
     assert_eq!(receipt.str_field("device_class"), Some("j313ap"));
     assert_eq!(receipt.str_field("boot_backend"), Some("spi-nor"));
     assert_eq!(receipt.get("nor_slot_model"), Some(&nor::slot_model()));

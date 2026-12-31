@@ -725,6 +725,10 @@ fn nand_full_stage_bundle_isc_and_ean_swap_round_trip() {
     assert_eq!(u16::from_le_bytes(desc[4..6].try_into().unwrap()), 4); // 16 KiB = 4 * 4 KiB
 
     assert_eq!(bundle::verify(&out_dir).unwrap(), parsed);
+    assert_eq!(
+        bundle::against_ipsw(&out_dir, &parsed, &args.ipsw, Selection::Core).unwrap(),
+        parsed.get("artifacts").unwrap().as_array().unwrap().len() - 2
+    );
     let fixtures = parsed.get("fixtures").unwrap();
     for flag in ["isc_staged", "ean_staged", "ean_keys_swapped"] {
         assert_eq!(fixtures.get(flag).and_then(JsonValue::as_bool), Some(true));
@@ -1611,5 +1615,69 @@ fn j313_primary_pair_uses_one_slot_and_preserves_boot_objects() {
     assert!(check(&prep.components).is_err());
     prep.components.remove(ans);
     assert!(check(&prep.components).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn source_reconstruction_rejects_rewritten_receipts_and_wrong_identity() {
+    let dir = tmp_dir("rebuild");
+    let fx = build_full_fixture(&dir, "27.2.1", "26B131", true);
+    let out = dir.join("bundle");
+    let args = StageArgs {
+        ipsw: fx.ipsw_path.to_str().unwrap().into(),
+        device_class: Some("j700ap".into()),
+        output: Some(out.clone()),
+        ..StageArgs::default()
+    };
+    run(&args).unwrap();
+    let mut plan = bundle::verify(&out).unwrap();
+    let compare = |plan: &JsonValue| bundle::against_ipsw(&out, plan, &args.ipsw, Selection::Core);
+    assert_eq!(
+        compare(&plan).unwrap(),
+        plan.get("artifacts").unwrap().as_array().unwrap().len()
+    );
+    assert!(
+        bundle::against_ipsw(&out, &plan, "https://invalid.example/a", Selection::Core).is_err()
+    );
+    for key in [
+        "chip_id",
+        "board_id",
+        "ipsw_build",
+        "security_domain",
+        "variant",
+    ] {
+        let mut changed = plan.clone();
+        changed
+            .as_object_mut()
+            .unwrap()
+            .insert(key.into(), JsonValue::Str("0xdead".into()));
+        assert!(compare(&changed).is_err(), "{key}");
+    }
+    let file = "payloads/LLB.im4p";
+    let path = out.join(file);
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let JsonValue::Array(rows) = plan.as_object_mut().unwrap().get_mut("artifacts").unwrap() else {
+        unreachable!()
+    };
+    let row = rows
+        .iter_mut()
+        .find(|r| r.str_field("path") == Some(file))
+        .unwrap();
+    row.as_object_mut()
+        .unwrap()
+        .insert("sha256".into(), JsonValue::Str(hex(&sha256(&bytes))));
+    let updated = plan.to_pretty_string();
+    fs::write(out.join("stage-plan.json"), &updated).unwrap();
+    fs::write(
+        out.join("stage-plan.sha256"),
+        hex(&sha256(updated.as_bytes())),
+    )
+    .unwrap();
+    let reopened = bundle::verify(&out).unwrap();
+    assert!(
+        matches!(compare(&reopened), Err(crate::Error::Refused(msg)) if msg.contains("rebuilt payloads/LLB.im4p"))
+    );
     fs::remove_dir_all(dir).unwrap();
 }

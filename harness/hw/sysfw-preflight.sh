@@ -159,7 +159,8 @@ if [[ -n $reference ]]; then
     jq '.reference.manifest_coverage | .manifest_only |= length' "$out/preview.json"
 fi
 expect 4 "$out/stage.json" "$cli" sysfw stage --offline "${identity[@]}" --ipsw "$image" --output "$out/bundle" --json
-expect 0 "$out/verify.json" "$cli" sysfw verify --bundle "$out/bundle" --json
+expect 0 "$out/verify.json" "$cli" sysfw verify --bundle "$out/bundle" \
+    --ipsw "$image" --offline --include-peripherals --target "$version" --build "$build" --json
 jq -es '
     . as [$before,$download,$preview,$stage,$verify] |
     $preview.boot_sfr_ticket_match == true and
@@ -178,6 +179,7 @@ jq -es '
     $preview.candidate.nor_slot_model.slot_bytes == $before.nor_inspection.slot_bytes and
     $preview.candidate.nor_slot_model.restore_records_included == false and
     $preview.candidate.storage_comparison != null and $verify.artifacts_verified == true and
+    $verify.source_artifacts_verified == ($stage.artifacts|length) and
     $stage.published == true and $stage.hardware_writes == false and $preview.hardware_writes == false
 ' "$out"/{before,download,preview,stage,verify}.json >/dev/null
 trap - ERR

@@ -186,7 +186,7 @@ commands:
       --include-fud            also check Update IM4Ps marked IsFUDFirmware
                                (download, upgrade --dry-run, verify and stage)
       --include-peripherals    include FUD plus Timer, TCON and SE package checks
-                               (download, upgrade --dry-run and stage)
+                               (download, upgrade --dry-run, verify --bundle and stage)
       --inspect-nor            cross-check live SPI NOR, SFR and EAN read only
                                (also available for status and verify)
       --inspect-recovery       also verify stored recovery boot files on J313
@@ -194,6 +194,8 @@ commands:
       --target <v> --build <b> require this exact release for the candidate
   sysfw verify      check --target <version> --build <build> against SFR and boot
                     evidence, or recheck a rehearsal with --bundle <directory>
+      --ipsw <file>            with --bundle, rebuild artifacts from the local source
+                               using the same --include-* selection as stage
       --inspect-nor --ipsw <file>  compare matching release with the installed ticket
       --expected-iboot <text>  require the exact running iBoot1 version
   sysfw history     report current/fallback/proposed records or a saved --bundle

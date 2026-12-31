@@ -322,7 +322,8 @@ aurora-stub sysfw stage --dry-run --offline --ipsw "$IPSW" \
     --board-id 0x26 --chip-id 0x8103 --device-class j313ap --current 27.2.1
 aurora-stub sysfw stage --offline --ipsw "$IPSW" --device-class j313ap \
     --current 27.2.1 --output ./rehearsal --json
-aurora-stub sysfw verify --bundle ./rehearsal --target 27.3.1 --build 26C91
+aurora-stub sysfw verify --bundle ./rehearsal --target 27.3.1 --build 26C91 \
+    --offline --ipsw "$IPSW"
 aurora-stub sysfw history --bundle ./rehearsal
 aurora-stub sysfw recover --bundle ./rehearsal
 ```
@@ -362,6 +363,17 @@ a restore IPSW or an SFR OTA with a single manifest at the expected location.
   `stage-plan.sha256` detects accidental changes to the receipt. Neither
   file authenticates a bundle supplied by someone else. Keep tickets,
   firmware, snapshots and the entire output directory private.
+
+Use `verify --bundle DIR --ipsw FILE` with the original local archive and
+the same `--include-fud` or `--include-peripherals` selection used for staging.
+It reopens the archive, reselects the Update identity and rebuilds the
+firmware files. The rebuilt lengths and SHA-256 values must match the
+checked files. `source_artifacts_verified` counts these comparisons. For
+ticket-bearing rehearsals this uses the bundle's ticket. It reuses the
+reported generations and observed order for an EAN fixture. Copies under
+`fixtures/` retain their separate receipt checks and are excluded from that
+count. Supply a trusted archive independently. This comparison cannot prove
+the archive's provenance, the device layout or authorization to install.
 
 For a rehearsal using existing **regular-file images**, name each selected
 image twice to identify both its input and the copy that may be edited.

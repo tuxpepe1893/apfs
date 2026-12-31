@@ -187,6 +187,11 @@ check_json 4 '.published == true and .live_commit_ready == false and
     "${stage[@]}" --output "$bundle"
 check_json 0 '.artifacts_verified == true and .plan.ipsw_build == "26C91"' \
     verify --bundle "$bundle" --target 27.3.1 --build 26C91
+check_json 0 '.source_artifacts_verified == (.plan.artifacts | length)' \
+    verify --bundle "$bundle" --offline --ipsw "$ipsw"
+check_json 2 '.action == "error"' verify --bundle "$bundle" --include-fud
+check_json 2 '.action == "error"' verify --bundle "$bundle" --ipsw https://invalid.example/image.ipsw
+check_json 1 '.action == "error"' verify --bundle "$bundle" --include-fud --ipsw "$ipsw"
 check_json 2 '.action == "error"' "${stage[@]}" --signer-sha256 "$wrong_pin"
 check_json 1 '.action == "error" and (.error|contains("--signer-sha256"))' \
     verify --bundle "$bundle" --signer-sha256 "$wrong_pin"
@@ -196,7 +201,7 @@ check_json 0 '.artifacts_verified == true and .recovery_performed == false' reco
 check_json 4 '.published == true and (.components | length == 4)' \
     "${stage[@]}" --include-fud --output /tmp/expanded
 check_json 0 '.artifacts_verified == true and (.plan.artifacts | length == 4)' \
-    verify --bundle /tmp/expanded
+    verify --bundle /tmp/expanded --ipsw "$ipsw" --include-fud
 cat /tmp/expanded/payloads/SEP.im4p >/tmp/expanded/payloads/ANE.im4p
 check_json 1 '.action == "error" and (.error | contains("checksum mismatch"))' verify --bundle /tmp/expanded
 
@@ -209,7 +214,8 @@ check_json 6 '.candidate.unselected_manifest_keys == [] and .hardware_writes == 
 check_json 2 '.action == "error"' "${stage[@]}" --include-fud --include-peripherals
 check_json 4 '.published == true and (.artifacts | length == 5)' \
     "${stage[@]}" --include-peripherals --output /tmp/peripherals
-check_json 0 '.artifacts_verified == true' verify --bundle /tmp/peripherals
+check_json 0 '.artifacts_verified == true and .source_artifacts_verified == 5' \
+    verify --bundle /tmp/peripherals --offline --ipsw "$ipsw" --include-peripherals
 timer=/tmp/peripherals/peripherals/Timer,RTKitOS,1.rkos
 [[ $(<"$timer") == new! ]]
 printf 'old!' >"$timer"

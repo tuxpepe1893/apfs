@@ -2,6 +2,9 @@
 //! Publish one self-contained rehearsal. Inputs are immutable. If staging
 //! stops before the final directory rename the old images remain usable.
 
+mod recheck;
+pub(crate) use recheck::against_ipsw;
+
 use super::{
     ComponentRole, JsonValue, PreparedStage, StageArgs, build_plan_json, require_regular_file,
     sfr_proposed_files, stage_ean_image_fixture, stage_isc_image_fixture,
@@ -202,23 +205,13 @@ fn copy_fixture(source: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Result<JsonValue> {
-    // Validate every archive-derived filename before creating anything.
-    let mut names = BTreeSet::new();
-    for c in &prep.components {
-        component_name(&c.manifest_key)?;
-        if !names.insert(c.manifest_key.to_ascii_lowercase()) {
-            refuse!("ambiguous firmware component names");
-        }
-    }
-
-    let scratch = Scratch::new(out)?;
-    let mut receipts = Vec::new();
-    let mut write = |rel: &str, bytes: &[u8]| -> Result<()> {
-        store(&scratch.path(rel)?, bytes)?;
-        receipts.push((rel.to_string(), hex(&sha256(bytes)), bytes.len()));
-        Ok(())
-    };
+// Use the same artifact layout for publication and a fresh reconstruction
+// from source. Copies of user fixtures are verified separately by receipt.
+fn visit_files(
+    prep: &PreparedStage,
+    has_nor: bool,
+    mut write: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
     for (name, bytes) in &prep.peripherals.images {
         write(name, bytes)?;
     }
@@ -262,7 +255,7 @@ pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Res
         write("nand/fw-payload.bin", &nand.payload)?;
         write("nand/snap-desc.bin", &nand.descriptor)?;
     }
-    if prep.personalized && !prep.nor_regions.is_empty() {
+    if prep.personalized && has_nor {
         let j313 = super::nor::is_j313(&prep.device_class, prep.board_id, prep.chip_id)?;
         for c in prep
             .components
@@ -277,6 +270,27 @@ pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Res
             write(&format!("{dir}/{}.img4", c.manifest_key), bytes)?;
         }
     }
+    Ok(())
+}
+
+pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Result<JsonValue> {
+    // Validate every archive-derived filename before creating anything.
+    let mut names = BTreeSet::new();
+    for c in &prep.components {
+        component_name(&c.manifest_key)?;
+        if !names.insert(c.manifest_key.to_ascii_lowercase()) {
+            refuse!("ambiguous firmware component names");
+        }
+    }
+
+    let scratch = Scratch::new(out)?;
+    let mut receipts = Vec::new();
+    let write = |rel: &str, bytes: &[u8]| -> Result<()> {
+        store(&scratch.path(rel)?, bytes)?;
+        receipts.push((rel.to_string(), hex(&sha256(bytes)), bytes.len()));
+        Ok(())
+    };
+    visit_files(prep, !prep.nor_regions.is_empty(), write)?;
     for (rel, source) in [
         ("fixtures/ean.img", args.stage_ean_image.as_deref()),
         ("fixtures/isc.img", args.stage_isc_image.as_deref()),
