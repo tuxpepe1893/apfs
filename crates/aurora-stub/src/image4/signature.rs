@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
 //! Check the IM4M body with the public key in a single embedded X.509
 //! certificate. An optional external certificate pin binds the key used.
-//! This does not implement Apple's certification or boot policy.
+//! The pinned T8103 profile additionally verifies the issuer signature and
+//! the constraints of one specific signing certificate. This is neither a
+//! general X.509 validator nor an implementation of Apple boot policy.
+#[path = "t8103.rs"]
+mod t8103;
 use super::{OCTET_STRING, SEQUENCE, SET, UNIVERSAL, tagged_sequence, uint, whole};
 use crate::error::{Result, refuse};
 use crate::hash::sha256;
+pub(crate) use t8103::is_pinned;
 
 /// Only the version-zero, one-certificate layout observed on J313 is supported.
 pub(crate) fn check(ticket: &[u8], expected: Option<&[u8; 32]>) -> Result<[u8; 32]> {
@@ -42,17 +47,28 @@ pub(crate) fn check(ticket: &[u8], expected: Option<&[u8; 32]>) -> Result<[u8; 3
     if expected.is_some_and(|pin| pin != &fingerprint) {
         refuse!("IM4M signing certificate does not match --signer-sha256");
     }
-    verify(cert.raw, body.raw, sig.value)?;
+    if is_pinned(&fingerprint) {
+        t8103::verify_signer(cert.raw)?;
+    }
+    verify(Key::Certificate(cert.raw), body.raw, sig.value)?;
+    if is_pinned(&fingerprint) {
+        t8103::check_constraints(&super::Manifest::parse(ticket)?)?;
+    }
     Ok(fingerprint)
 }
 
+enum Key<'a> {
+    Certificate(&'a [u8]),
+    AppleG2,
+}
+
 #[cfg(not(target_os = "linux"))]
-fn verify(_: &[u8], _: &[u8], _: &[u8]) -> Result<()> {
+fn verify(_: Key<'_>, _: &[u8], _: &[u8]) -> Result<()> {
     refuse!("IM4M signature checking requires Linux");
 }
 
 #[cfg(target_os = "linux")]
-fn verify(cert: &[u8], body: &[u8], signature: &[u8]) -> Result<()> {
+fn verify(source: Key<'_>, body: &[u8], signature: &[u8]) -> Result<()> {
     use std::fs::File;
     use std::io::{Seek, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -92,14 +108,20 @@ fn verify(cert: &[u8], body: &[u8], signature: &[u8]) -> Result<()> {
         cmd.env_clear().stderr(Stdio::null());
         cmd
     }
-    let public = openssl()
-        .args(["x509", "-inform", "DER", "-pubkey", "-noout"])
-        .stdin(input(cert)?)
-        .output()?;
-    if !public.status.success() || !public.stdout.starts_with(b"-----BEGIN PUBLIC KEY-----") {
-        refuse!("invalid IM4M signing certificate");
-    }
-    let key = input(&public.stdout)?;
+    let key = match source {
+        Key::Certificate(cert) => {
+            let public = openssl()
+                .args(["x509", "-inform", "DER", "-pubkey", "-noout"])
+                .stdin(input(cert)?)
+                .output()?;
+            if !public.status.success() || !public.stdout.starts_with(b"-----BEGIN PUBLIC KEY-----")
+            {
+                refuse!("invalid IM4M signing certificate");
+            }
+            input(&public.stdout)?
+        }
+        Key::AppleG2 => input(include_bytes!("apple-secure-boot-g2.pub"))?,
+    };
     let sig = input(signature)?;
     let fds = [key.as_raw_fd(), sig.as_raw_fd()];
     let mut cmd = openssl();
@@ -126,7 +148,12 @@ fn verify(cert: &[u8], body: &[u8], signature: &[u8]) -> Result<()> {
         });
     }
     if !cmd.status()?.success() {
-        refuse!("IM4M body signature verification failed");
+        match source {
+            Key::AppleG2 => {
+                refuse!("T8103 signing certificate issuer signature verification failed")
+            }
+            Key::Certificate(_) => refuse!("IM4M body signature verification failed"),
+        }
     }
     Ok(())
 }
@@ -175,10 +202,11 @@ mod tests {
         };
         assert_eq!(signature.value[0], 0);
         let mut sig = signature.value[1..].to_vec();
-        verify(&cert, body.raw, &sig).unwrap();
-        assert!(verify(&cert, &body.raw[1..], &sig).is_err());
+        verify(Key::Certificate(&cert), body.raw, &sig).unwrap();
+        assert!(verify(Key::Certificate(&cert), &body.raw[1..], &sig).is_err());
+        assert!(verify(Key::AppleG2, body.raw, &sig).is_err());
         sig[0] ^= 1;
-        assert!(verify(&cert, body.raw, &sig).is_err());
-        assert!(verify(&[], body.raw, &sig).is_err());
+        assert!(verify(Key::Certificate(&cert), body.raw, &sig).is_err());
+        assert!(verify(Key::Certificate(&[]), body.raw, &sig).is_err());
     }
 }

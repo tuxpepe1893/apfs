@@ -95,8 +95,10 @@ impl Report {
             "  Checked SFR SEP and {} EAN payloads against installed tickets",
             self.ean.values().map(|v| v.tags.len()).sum::<usize>()
         );
-        println!("  Verified both signatures against their embedded keys.");
-        println!("  Apple trust, physical selection and header integrity remain unknown.");
+        println!(
+            "  Both IM4M signatures, the pinned T8103 issuer and certificate constraints match."
+        );
+        println!("  Freshness, physical selection and header integrity remain unknown.");
     }
 
     pub(crate) fn json(&self) -> J {
@@ -107,6 +109,10 @@ impl Report {
             .map(|(r, signer)| {
                 J::Object(BTreeMap::from([
                     ("embedded_signature_checked".into(), J::Bool(true)),
+                    (
+                        "pinned_t8103_profile_verified".into(),
+                        J::Bool(crate::image4::signature::is_pinned(signer)),
+                    ),
                     (
                         "signer_certificate_sha256".into(),
                         J::Str(crate::hash::hex(signer)),
@@ -318,6 +324,9 @@ pub(crate) fn inspect(f: &Facts, isc: &std::path::Path) -> Result<Report> {
             .ok_or_else(|| Error::Refused("truncated NOR slot".into()))?;
         let (boot, _) = Img4::split_firmware(slot, true)?;
         *signer = crate::image4::signature::check(boot.im4m, None)?;
+        if !crate::image4::signature::is_pinned(signer) {
+            refuse!("unrecognized J313 SFR signing certificate");
+        }
     }
     let baseline = check_sep(f, isc)?;
     let ean = check_ean(f)?;

@@ -62,14 +62,36 @@ ticket bindings and byte-for-byte reconstruction of both IFW bundles and
 NEFW. NOR and EAN generations can differ. Neither a matching ticket nor a
 larger generation proves physical selection. The header integrity field, freshness and fallback boot remain unverified.
 
-The Linux inspector uses `/usr/bin/openssl` to verify the SHA-384 signature
-on the encoded IM4M body in each observed NOR slot. This checks that the
-body matches the public key in its embedded certificate. The issuer chain
-and Apple policy remain unverified. Accordingly `apple_signature_verified`
-stays false. For an independent certificate comparison, supply the expected
-SHA-256 of the DER signing certificate with `verify --inspect-nor
---signer-sha256 HEX`. This checks the SFR-matching signer. A fingerprint
-read from the same machine only establishes continuity across checks.
+The Linux inspector verifies both IM4M body signatures and the issuing
+signature on the exact T8103 leaf certificate with `/usr/bin/openssl`. The
+narrow profile uses the public key from Apple Secure Boot Root CA G2.
+The same DER root was found in the J313 LLB and iBoot payloads of 26B131
+and 26C91. Its SHA-256 is
+`6428665d0b97c1ecb876d2d5a93257d467ffc188df66305dfd21f488e79c94ec`.
+The SHA-256 of the public key in DER SubjectPublicKeyInfo form is
+`c0c1b8013819f00aa080f2a8ffa6cd6bc3adf18452c09a0ab03fe2ec826c994c`.
+Reproduce the latter from the checked-in public key with
+
+```sh
+openssl pkey -pubin -in crates/aurora-stub/src/image4/apple-secure-boot-g2.pub \
+    -outform DER | sha256sum
+```
+
+The full signing certificate pin fixes its algorithm, key usage and critical
+[Image4 constraints](https://support.apple.com/guide/security/sec1f90fbad1/web).
+For that pin only, the inspector checks the common certificate validity
+interval, nine manifest rules and four required properties on **every**
+signed object, including unselected ones. A new certificate needs review.
+The result is `pinned_t8103_profile_verified` per record. This check only
+establishes the signature chain to the selected public key and the specified
+constraints. It cannot establish ROM trust, revocation status, current signing
+eligibility, nonce freshness, or installation authorization. The broader
+`apple_signature_verified` field stays false.
+
+For an additional certificate comparison, supply the expected SHA-256
+of the DER signing certificate with `verify --inspect-nor --signer-sha256 HEX`.
+This checks the SFR-matching signer. A fingerprint read from the same machine
+only establishes continuity across checks.
 
 An optional eighth script argument names a **local IPSW for the installed
 release**. This runs `upgrade --dry-run --inspect-nor` with both
