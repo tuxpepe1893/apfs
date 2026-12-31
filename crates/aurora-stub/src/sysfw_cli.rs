@@ -47,6 +47,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--offline",
         ],
         "stage" => &[
+            "--layout-from",
             "--signer-sha256",
             "--include-fud",
             "--include-peripherals",
@@ -108,6 +109,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--sha256",
         ],
         "verify" => &[
+            "--layout-from",
             "--inspect-archive",
             "--signer-sha256",
             "--inspect-nor",
@@ -582,6 +584,7 @@ fn rehearsal(a: Args) -> Result<u8> {
         isc: a.isc,
         disk: a.disk,
         adt: a.adt,
+        layout_from: a.layout_from,
         ean: a.ean,
         target: a.target,
         current: a.current,
@@ -646,6 +649,10 @@ fn inspect_bundle(a: &Args, action: &str, path: &Path) -> Result<u8> {
             .is_some_and(|v| plan.str_field("ipsw_build") != Some(v))
     {
         refuse!("staging receipt does not match the requested release");
+    }
+    if let Some(report) = a.layout_from.as_deref() {
+        stage::layout::compare(&plan, report)?;
+        root.insert("layout_report_matched".into(), J::Bool(true));
     }
     if let Some(source) = a.ipsw.as_deref() {
         let count = stage::bundle::against_ipsw(path, &plan, source, a.sysfw_selection)?;
@@ -741,6 +748,11 @@ pub fn run(a: Args) -> Result<u8> {
     {
         return Err(usage(
             "--inspect-archive requires --bundle, a local --ipsw and --include-peripherals",
+        ));
+    }
+    if action == "verify" && a.layout_from.is_some() && (a.ipsw.is_none() || a.bundle.is_none()) {
+        return Err(usage(
+            "verify --layout-from needs --bundle and a local --ipsw",
         ));
     }
     if a.inspect_recovery && !a.inspect_nor {
@@ -902,6 +914,9 @@ pub fn run(a: Args) -> Result<u8> {
             root.insert("signer_pin_matched".into(), J::Bool(true));
         }
         root.insert("nor_inspection".into(), report.json());
+        if let Some(layout) = report.measured(&f)? {
+            root.insert("reported_layout".into(), layout);
+        }
         if !a.json {
             report.print();
         }

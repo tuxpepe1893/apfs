@@ -196,6 +196,7 @@ commands:
                     evidence, or recheck a rehearsal with --bundle <directory>
       --ipsw <file>            with --bundle, rebuild artifacts from the local source
                                using the same --include-* selection as stage
+      --layout-from <json>     compare a bundle to a J313 --inspect-nor report
       --inspect-archive        check all Update entries in a full J313 IPSW
                                (with --bundle --ipsw --include-peripherals).
                                Encrypted images need Apple's public key service.
@@ -233,6 +234,8 @@ commands:
       --ean <file>             offline EAN (0x0d) image for A/B slot planning
       --target <version>       target macOS floor (default 27.2)
       --current <version>      additional downgrade check, never proof of boot
+      --layout-from <json>     use a J313 upgrade preview for sizing and order
+                               (local IPSW, --current, no ticket or fixture inputs)
       --device-class <class>   offline BuildManifest DeviceClass (when --isc absent)
       --board-id <hex>         offline BuildManifest ApBoardID (with --chip-id)
       --chip-id <hex>          offline BuildManifest ApChipID (with --board-id)
@@ -425,6 +428,7 @@ struct Args {
     sha256: Option<String>,
     signer_sha256: Option<String>,
     reference_ipsw: Option<String>,
+    layout_from: Option<PathBuf>,
     current: Option<String>,
     fixture_root: Option<PathBuf>,
     bundle: Option<PathBuf>,
@@ -1002,6 +1006,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--sha256" => a.sha256.replace(value).map(drop),
             "--signer-sha256" => a.signer_sha256.replace(value).map(drop),
             "--reference-ipsw" => a.reference_ipsw.replace(value).map(drop),
+            "--layout-from" => a.layout_from.replace(value.into()).map(drop),
             "--current" => a.current.replace(value).map(drop),
             "--fixture-root" => a.fixture_root.replace(value.into()).map(drop),
             "--bundle" => a.bundle.replace(value.into()).map(drop),

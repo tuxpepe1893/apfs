@@ -212,6 +212,49 @@ Reopening the bundle rechecks the model and file placement. Neither the
 unpersonalized nor the ticket-bearing rehearsal includes fresh restore
 records or a flashable NOR image.
 
+## Using a measured layout without privileged staging
+
+The hardware script saves a second read-only inventory in `after.json`
+after publishing the bundle. The offline stage and verification commands
+are equivalent to
+
+```sh
+aurora-stub sysfw stage --offline --board-id 38 --chip-id 33027 \
+    --current 27.2.1 --target 27.3.1 --ipsw "$IPSW" --include-peripherals \
+    --layout-from "$OUT/preview.json" --output "$OUT/bundle" --json
+aurora-stub sysfw verify --offline --bundle "$OUT/bundle" --ipsw "$IPSW" \
+    --include-peripherals --layout-from "$OUT/after.json" --json
+```
+
+Use a new output directory and the actual device and release values.
+For staging, `--layout-from` takes the JSON output of an
+`upgrade --dry-run --inspect-nor` with the same candidate, target and
+component selection. Supply `--current` explicitly. The command rejects
+fixture inputs, tickets and same-version overrides in this mode. For
+verification, use a fresh `status --inspect-nor --json` or a matching
+preview. The latter also compares the candidate. Both commands require
+a local IPSW. Only device inspection requires elevated access.
+
+The bundle records the reported SFR release, running iBoot1, NOR and EAN
+generations, object order and lengths. The fixed J313 profile supplies
+the region map. No file path or device address from the report is used
+for I/O. The report supplies no raw ticket, boot nonce, ECID or attestation.
+A report can be copied or edited. Comparing two reports establishes
+agreement only. The offline verdict remains unknown (exit 4) even when
+the hardware script obtained the report locally.
+
+`storage_projection` uses the signed SFR-matching pair's measured overhead
+to estimate the space occupied by LLB and ANS in one NOR slot. It calculates
+the two EAN bundle sizes using the observed ticket length, DER wrappers,
+inner headers and 4 KiB padding. The append calculation assumes both old
+bundles remain allocated. The IFW payload order comes from the SFR match.
+Each projected inner and directory generation advances independently past
+the highest corresponding counter. Equal IFW directory counters are valid.
+The estimates cannot select a physical slot or establish the size of a
+new ticket. A negative margin indicates that the modeled sizes exceed
+available space. Raw objects that already exhaust the modeled space or
+counters that would require a reset stop the rehearsal.
+
 ## Inspecting the full J313 Update identity
 
 Use `harness/hw/sysfw-preflight.sh --latest --inspect-archive` for the
@@ -481,6 +524,39 @@ original inventory's version verdict, independently of `published`.
 | 4 | Insufficient evidence for the requested comparison |
 | 5 | Conflicting evidence, pending proposal or inconsistent bundle during recovery inspection |
 | 6 | Live installation disabled, with reasons in `open_live_commit_gates` |
+
+## Linux interfaces checked on J313
+
+For a J313AP running `linux-aurora 7.3.0.aurora24-1`, compare the installed
+`include/uapi/linux/apple-sep.h` and `apple_sep_attest.h` under
+`/usr/lib/modules/$(uname -r)/build` with the source commits below.
+Both headers were byte-identical across these four revisions and the
+installed kernel at the time of this check.
+
+| Kernel source | Revision inspected |
+| --- | --- |
+| [Omarchy package](https://github.com/omacom/omarchy-pkgs/blob/9b5f58f7bc3a5f524b4c1a98a42b6422ddc67cf4/pkgbuilds/linux-aurora/PKGBUILD#L45) | [851f20b4](https://github.com/omacom/linux-aurora/tree/851f20b4675bdf0f92da370c8677f3f823e43022/include/uapi/linux) |
+| [Aurora Arch package](https://github.com/aurora-silicon/alarm-aurora/blob/3246b3ce65e691cc272bb3d3ff04124fc0fe6bfc/packages/linux-aurora/PKGBUILD) | [ec75a78e](https://github.com/aurora-silicon/linux/tree/ec75a78e48849ad98960676830301ac0a168686d/include/uapi/linux) |
+| Omarchy integration | [c4e976e9](https://github.com/omacom/linux-aurora/blob/c4e976e9b98c7723307370ba1c06b31b85279383/include/uapi/linux/apple-sep.h) |
+| Aurora main | [5a84cbb5](https://github.com/aurora-silicon/linux/blob/5a84cbb55949917838d2cb132d450c660f6b5e36/include/uapi/linux/apple-sep.h) |
+
+Aurora's [PNON driver](https://github.com/aurora-silicon/linux/blob/5a84cbb55949917838d2cb132d450c660f6b5e36/drivers/soc/apple/pnon.rs#L197-L225)
+handles LocalPolicy transactions. The [Omarchy package interface](https://github.com/omacom/linux-aurora/blob/851f20b4675bdf0f92da370c8677f3f823e43022/drivers/soc/apple/pnon_dev.rs)
+also exposes boot policy operations. Neither supplies fresh AP and SEP
+nonces for an SFR transaction. On the inspected boot the driver was in
+keystore-only mode with `/dev/sep-attest` present and no `/dev/sep-pnon`.
+Changing that mode would still leave the SFR interface unaccounted for.
+The firmware MTD partition is marked read-only. No atomic transaction
+covering the SPI flash and ANS firmware namespace was found in these
+drivers. Raw writable storage alone would not establish a safe update.
+
+[Omarchy's firmware command](https://github.com/omacom/omarchy/blob/79f3a4a32cc65881325a022ef0558289ddd72fb1/bin/omarchy-update-firmware)
+calls fwupd. No Apple SFR update provider or EFI system resource table
+was found on this host. [Aurora's J313 qualification](https://github.com/aurora-silicon/aurora-installer/pull/332)
+concerns the OS boot stub. The [whole-disk guide](https://github.com/aurora-silicon/aurora-installer/blob/fa373389cf91b1846fe53fe4f4742e6ab2dede1b/macOS/docs/whole-disk.md#L85)
+separates startup firmware from system firmware after removing macOS.
+These observations apply to the listed revisions. Check newer kernel
+interfaces and device support before relying on them for another build.
 
 ## Safety boundary and open gates before live writes
 

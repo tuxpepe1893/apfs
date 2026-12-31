@@ -190,6 +190,10 @@ check_json 0 '.artifacts_verified == true and .plan.ipsw_build == "26C91"' \
 check_json 0 '.source_artifacts_verified == (.plan.artifacts | length)' \
     verify --bundle "$bundle" --offline --ipsw "$ipsw"
 check_json 2 '.action == "error"' verify --bundle "$bundle" --include-fud
+check_json 2 '.action == "error"' verify --bundle "$bundle" --layout-from /dev/null
+check_json 2 '.action == "error"' verify --layout-from /dev/null --ipsw "$ipsw"
+check_json 2 '.action == "error"' "${stage[@]}" --layout-from /dev/null --current 27.2
+check_json 1 '.action == "error"' verify --bundle "$bundle" --ipsw "$ipsw" --layout-from /dev/null
 check_json 2 '.action == "error"' verify --bundle "$bundle" --ipsw https://invalid.example/image.ipsw
 check_json 1 '.action == "error"' verify --bundle "$bundle" --include-fud --ipsw "$ipsw"
 check_json 2 '.action == "error"' "${stage[@]}" --signer-sha256 "$wrong_pin"

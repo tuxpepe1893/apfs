@@ -672,6 +672,7 @@ fn nand_full_stage_bundle_isc_and_ean_swap_round_trip() {
 
     let args = StageArgs {
         isc: Some(fx.isc_path.clone()),
+        layout_from: None,
         disk: None,
         adt: Some(adt_path),
         ean: Some(fx.ean_path.clone()),
@@ -822,6 +823,7 @@ fn fallback_boot_targets_ifw1_instead_of_overwriting_booted_ifw2() {
 
     let args = StageArgs {
         isc: Some(fx.isc_path.clone()),
+        layout_from: None,
         disk: None,
         adt: Some(adt_path),
         ean: Some(fx.ean_path.clone()),
@@ -942,6 +944,7 @@ fn refuses_downgrade_same_version_bad_digest_and_non_regular_files() {
     let fx = build_full_fixture(&dir, "26.6.2", "25F50", false);
     let base = StageArgs {
         isc: Some(fx.isc_path.clone()),
+        layout_from: None,
         disk: None,
         adt: None,
         ean: None,
@@ -1306,6 +1309,7 @@ fn ean_stage_args(fx: &FixtureSet) -> StageArgs {
     fs::write(&adt, synthetic_nand_adt()).unwrap();
     StageArgs {
         isc: Some(fx.isc_path.clone()),
+        layout_from: None,
         disk: None,
         adt: Some(adt),
         ean: Some(fx.ean_path.clone()),

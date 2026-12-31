@@ -34,6 +34,7 @@ struct Record {
     generation: u32,
     start: u32,
     used: usize,
+    envelope_bytes: usize,
     iboot: String,
     ean_key: String,
     matches_sfr: bool,
@@ -63,6 +64,63 @@ struct Baseline {
 }
 
 impl Report {
+    /// Transfer geometry and observed object order to an unprivileged
+    /// rehearsal. Never include device identifiers, tickets or restore data.
+    pub(crate) fn measured(&self, f: &Facts) -> Result<Option<J>> {
+        if f.boot_sfr_match() != Some(true) {
+            return Ok(None);
+        }
+        let (Some(release), Some(summary)) = (&f.sfr, &f.ean_summary) else {
+            refuse!("missing SFR release or EAN directory")
+        };
+        let mut groups = BTreeMap::new();
+        for key in ["ifw1", "ifw2", "nefw"] {
+            let (Some(bundle), Some(entry)) = (
+                self.ean.get(key),
+                summary.entries.iter().find(|e| e.key == key),
+            ) else {
+                refuse!("missing measured {key} bundle")
+            };
+            groups.insert(
+                key.to_owned(),
+                J::Object(BTreeMap::from([
+                    ("inner".into(), J::Int(bundle.generation.into())),
+                    ("directory".into(), J::Int(entry.generation.into())),
+                    (
+                        "order".into(),
+                        J::Array(bundle.tags.iter().cloned().map(J::Str).collect()),
+                    ),
+                ])),
+            );
+        }
+        let current = self.current()?;
+        let mut slots = BTreeMap::new();
+        for r in &self.records {
+            slots.insert(r.ean_key.clone(), J::Int(r.generation.into()));
+        }
+        Ok(Some(J::Object(BTreeMap::from([
+            ("sfr_version".into(), J::Str(release.version.clone())),
+            ("sfr_build".into(), J::Str(release.build.clone())),
+            ("iboot".into(), J::Str(current.iboot.clone())),
+            ("matched_ifw".into(), J::Str(current.ean_key.clone())),
+            ("nor_generations_by_ifw".into(), J::Object(slots)),
+            (
+                "nor_envelope_bytes".into(),
+                J::Int(current.envelope_bytes as i64),
+            ),
+            (
+                "ticket_bytes".into(),
+                J::Int(self.baseline.ticket.len() as i64),
+            ),
+            (
+                "ean_directory_bytes".into(),
+                J::Int(summary.total_bytes.into()),
+            ),
+            ("ean_used_bytes".into(), J::Int(summary.used_bytes.into())),
+            ("ean".into(), J::Object(groups)),
+        ]))))
+    }
+
     pub(crate) fn require_signer(&self, pin: &[u8; 32]) -> Result<()> {
         if !self
             .records
@@ -220,6 +278,7 @@ fn parse_record(page: &[u8], images: &[u8], f: &Facts) -> Result<Record> {
         generation,
         start,
         used: SLOT - padding.len(),
+        envelope_bytes: SLOT - padding.len() - boot.im4p.raw.len() - storage.im4p.raw.len(),
         iboot: iboot.into(),
         ean_key: h.key.clone(),
         matches_sfr: h.matches_sfr,

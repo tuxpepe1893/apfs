@@ -73,7 +73,7 @@ fn artifact_name(rel: &str) -> Result<()> {
     }
 }
 
-fn open_regular(path: &Path, limit: u64) -> Result<File> {
+pub(super) fn open_regular(path: &Path, limit: u64) -> Result<File> {
     require_regular_file(path, "staging artifact")?;
     let file = OpenOptions::new()
         .read(true)
@@ -387,6 +387,7 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
     let mut keys = BTreeSet::new();
     let mut roles = BTreeSet::new();
     let j313 = super::nor::check_model(plan)?;
+    super::layout::check(plan, j313)?;
     let mut nor_tags = BTreeSet::new();
     for c in components {
         let (Some(key), Some(role)) = (c.str_field("key"), c.str_field("role")) else {

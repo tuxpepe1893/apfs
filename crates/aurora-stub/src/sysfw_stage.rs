@@ -16,6 +16,7 @@
 
 pub(crate) mod archive;
 pub mod bundle;
+pub(crate) mod layout;
 mod metadata;
 mod nor;
 mod peripheral;
@@ -111,6 +112,7 @@ pub struct StageArgs {
     pub isc: Option<PathBuf>,
     pub disk: Option<PathBuf>,
     pub adt: Option<PathBuf>,
+    pub layout_from: Option<PathBuf>,
     pub ean: Option<PathBuf>,
     pub target: Option<String>,
     /// A declared baseline can prevent a downgrade. It is never boot evidence.
@@ -237,6 +239,7 @@ pub struct NandSnapshotBundle {
 
 /// Complete, verified offline staging plan produced by `prepare_stage()`.
 pub struct PreparedStage {
+    measured: Option<(JsonValue, JsonValue)>,
     metadata: Option<metadata::Metadata>,
     unselected: Vec<(String, Option<Vec<u8>>)>,
     peripherals: peripheral::Checks,
@@ -1227,6 +1230,18 @@ fn verify_components(
 /// Verify and prepare all system firmware staging artifacts without mutating
 /// any live hardware.
 pub fn prepare_stage(args: &StageArgs) -> Result<PreparedStage> {
+    if args.layout_from.is_some()
+        && (args.adt.is_some()
+            || args.ean.is_some()
+            || args.isc.is_some()
+            || args.disk.is_some()
+            || args.apticket.is_some()
+            || args.allow_same_version
+            || args.current.is_none()
+            || args.ipsw.contains("://"))
+    {
+        return Err(crate::Error::Usage("--layout-from needs --current and a local IPSW without fixture inputs, same-version override or ticket".into()));
+    }
     for (source, destination, flag) in [
         (&args.isc, &args.stage_isc_image, "--isc"),
         (&args.ean, &args.stage_ean_image, "--ean"),
@@ -1254,7 +1269,11 @@ pub fn prepare_stage(args: &StageArgs) -> Result<PreparedStage> {
         args.disk.as_deref(),
         args.ean.as_deref(),
     )?;
-    prepare_with_facts(args, facts)
+    let mut prep = prepare_with_facts(args, facts)?;
+    if let Some(path) = &args.layout_from {
+        layout::bind(&mut prep, path)?;
+    }
+    Ok(prep)
 }
 
 /// Match the exact installed release to independently read IPSW members.
@@ -1344,6 +1363,12 @@ pub(super) fn preview_upgrade(
             );
         }
         let coverage = report.candidate(&prep.components)?;
+        if let Some(measured) = report.measured(facts)? {
+            let projection = layout::project(&measured, &plan)?;
+            plan.as_object_mut()
+                .unwrap()
+                .insert("storage_projection".into(), projection);
+        }
         plan.as_object_mut()
             .unwrap()
             .insert("storage_comparison".into(), coverage);
@@ -1639,6 +1664,7 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         })
         .collect();
     Ok(PreparedStage {
+        measured: None,
         peripherals,
         unselected,
         metadata,
@@ -2162,11 +2188,17 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
     );
 
     let backend_str = match prep.facts.adt_storage.as_ref().map(|a| a.boot_backend()) {
+        _ if prep.measured.is_some() => "spi-nor",
         Some(BootBackend::PcieNand { .. }) => "pcie-nand",
         Some(BootBackend::SpiNor(_)) => "spi-nor",
         _ => "unknown",
     };
     root.insert("boot_backend".into(), JsonValue::Str(backend_str.into()));
+
+    if let Some((measured, projection)) = &prep.measured {
+        root.insert("reported_layout".into(), measured.clone());
+        root.insert("storage_projection".into(), projection.clone());
+    }
 
     if let Some(plan) = &prep.ean_slot_plan {
         let mut ean_obj = BTreeMap::new();
@@ -2273,7 +2305,11 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
         .collect();
     root.insert("artifacts".into(), JsonValue::Array(art_arr));
 
-    let gates: Vec<JsonValue> = open_live_commit_gates(&prep.facts)
+    let mut unmet = open_live_commit_gates(&prep.facts);
+    if prep.measured.is_some() {
+        unmet[0] = "M2a-storage: Reported J313 SPI NOR layout only. No verified live NOR and EAN transaction.";
+    }
+    let gates: Vec<JsonValue> = unmet
         .iter()
         .map(|g| JsonValue::Str((*g).to_string()))
         .collect();
@@ -2312,7 +2348,14 @@ pub fn print_stage_summary(prep: &PreparedStage) {
         Some(BootBackend::Unknown) => {
             println!("  boot backend (ADT): unknown, no populated firmware map")
         }
+        None if prep.measured.is_some() => println!("  Reported boot backend is J313 SPI NOR"),
         None => println!("  boot backend (ADT): not provided (--adt)"),
+    }
+    if let Some((_, projection)) = &prep.measured {
+        println!(
+            "  Estimated sizes from the supplied report\n{}",
+            projection.to_pretty_string()
+        );
     }
     if let Some(plan) = &prep.ean_slot_plan {
         println!(

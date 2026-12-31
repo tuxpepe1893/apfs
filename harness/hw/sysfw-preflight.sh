@@ -171,11 +171,22 @@ if [[ -n $reference ]]; then
     echo "Verified the live boot manifest, IFW, NEFW, SEP and SFR metadata against $current"
     jq '.reference.manifest_coverage | .manifest_only |= length' "$out/preview.json"
 fi
-expect 4 "$out/stage.json" "$cli" sysfw stage --offline "${identity[@]}" --ipsw "$image" --output "$out/bundle" --json
+expect 4 "$out/stage.json" "$cli" sysfw stage --offline "${identity[@]}" --ipsw "$image" \
+    --layout-from "$out/preview.json" --output "$out/bundle" --json
+# Re-read hardware after publishing the unprivileged bundle. The report
+# contains no ticket or raw restore data. Do not open the bundle under sudo.
+expect 3 "$out/after.json" "${live[@]}" status "${inputs[@]}"
 expect 0 "$out/verify.json" "$cli" sysfw verify --bundle "$out/bundle" \
-    --ipsw "$image" "${archive[@]}" --include-peripherals --target "$version" --build "$build" --json
+    --layout-from "$out/after.json" --ipsw "$image" "${archive[@]}" --include-peripherals --target "$version" --build "$build" --json
 jq -es '
-    . as [$before,$download,$preview,$stage,$verify] |
+    . as [$before,$download,$preview,$stage,$verify,$after] |
+    $before.reported_layout != null and $before.reported_layout == $preview.reported_layout and
+    $preview.reported_layout == $stage.reported_layout and $stage.reported_layout == $after.reported_layout and
+    $after.nor_inspection == $before.nor_inspection and $after.system_recovery == $before.system_recovery and
+    $stage.storage_projection == $preview.candidate.storage_projection and
+    $stage.storage_projection.personalized_fit == null and $stage.storage_projection.active_slot == null and
+    $stage.boot_backend == "spi-nor" and $stage.nor_regions == $preview.candidate.nor_regions and
+    $stage.nor_slot_model == $preview.candidate.nor_slot_model and $verify.layout_report_matched == true and
     $preview.boot_sfr_ticket_match == true and
     $before.sfr_current == $preview.sfr_current and $before.nor_inspection == $preview.nor_inspection and
     $before.system_recovery == $preview.system_recovery and
@@ -194,7 +205,7 @@ jq -es '
     $preview.candidate.storage_comparison != null and $verify.artifacts_verified == true and
     $verify.source_artifacts_verified == ($stage.artifacts|length) and
     $stage.published == true and $stage.hardware_writes == false and $preview.hardware_writes == false
-' "$out"/{before,download,preview,stage,verify}.json >/dev/null
+' "$out"/{before,download,preview,stage,verify,after}.json >/dev/null
 if [[ ${archive[0]} == --inspect-archive ]]; then
     jq -e '.archive_inspection |
         .installation_authorized == false and .base_system_root_matched == true and
@@ -210,7 +221,8 @@ jq '{installed, candidate: .candidate.ipsw_version, build: .candidate.ipsw_build
     expected_iboot: .candidate.expected_iboot, checked: (.candidate.components|length),
     peripheral_checks: (.candidate.peripheral_checks|keys),
     unselected: (.candidate.unselected_manifest_keys|length),
-    storage: .candidate.storage_comparison, paths: .candidate.declared_boot_paths,
+    storage: .candidate.storage_comparison, projection: .candidate.storage_projection,
+    paths: .candidate.declared_boot_paths,
     hardware_writes, open_live_commit_gates}' "$out/preview.json"
 echo "Rehearsal verified in $out. Live installation is blocked."
 exit 6
