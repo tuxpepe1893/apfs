@@ -9,12 +9,18 @@
 //! only unpersonalized payloads.
 //!
 //! Backend models use the ADT and image metadata. EAN replacements keep a
-//! verified fallback. NOR extents bound aggregate size only. NAND descriptors
+//! verified fallback. Observed J313 NOR extents bound a single slot. NAND descriptors
 //! are for inspection only. All fixture changes go to private copies that
 //! are read back before publishing a single directory. No device writer,
 //! startup selection, nonce mutation or boot transition is implemented here.
 
+pub(crate) mod archive;
 pub mod bundle;
+pub(crate) mod layout;
+mod metadata;
+mod nor;
+pub(crate) mod ota;
+mod peripheral;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -57,19 +63,57 @@ pub const NAND_DESC_MAX_IMAGES: usize = 32;
 pub const NAND_DESC_LEN: usize = 4096;
 
 /// Remaining gates that keep live hardware flashing refused.
-pub const OPEN_LIVE_COMMIT_GATES: [&str; 5] = [
-    "M2a-storage: kernel ANS 0x0e opcode 0xe1/0xe2 ioctl and SPI NOR candidate-header A/B commit",
-    "M2b-nonces: Linux AP (BNCH) and SEP (snon) nonce slot acquisition without state corruption",
-    "M2c-promotion: post-reboot SFR/SEP commit and peripheral Stage-2 proof without boot-command=upgrade",
-    "M3-kernel: opt-in kernel interfaces for firmware storage and nonce query/commit",
-    "M5-recovery: proven per-Mac DFU revive and physical A/B fallback before live writes",
-];
+pub(crate) fn open_live_commit_gates(facts: &Facts) -> [&'static str; 5] {
+    let storage = match facts.adt_storage.as_ref().map(|a| a.boot_backend()) {
+        Some(BootBackend::SpiNor(_)) if facts.nor_firmware_writable() == Some(false) => {
+            "M2a-storage: SPI NOR is read-only. No verified atomic NOR and EAN transaction is available."
+        }
+        Some(BootBackend::SpiNor(_)) => {
+            "M2a-storage: No verified atomic SPI NOR and EAN transaction is available."
+        }
+        Some(BootBackend::PcieNand { .. }) => {
+            "M2a-storage: No verified atomic ANS boot snapshot and EAN transaction is available."
+        }
+        _ => "M2a-storage: Identify the boot backend and verify an atomic firmware transaction.",
+    };
+    [
+        storage,
+        "M2b-nonces: No supported fresh AP and SEP authorization for the target firmware.",
+        "M2c-promotion: SFR promotion, SEP commit, policy renewal and peripheral updates are unverified.",
+        "M3-kernel: Linux needs a supported interface for firmware authorization and commit.",
+        "M5-recovery: On-device fallback and recovery have not been proven for this Mac.",
+    ]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Selection {
+    #[default]
+    Core,
+    Fud,
+    Peripherals,
+}
+
+impl Selection {
+    fn inspect(
+        self,
+        zip: &Archive,
+        prefix: &str,
+        entries: &PlistValue,
+    ) -> Result<peripheral::Checks> {
+        if self == Self::Peripherals {
+            peripheral::load(zip, prefix, entries)
+        } else {
+            Ok(peripheral::Checks::default())
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct StageArgs {
     pub isc: Option<PathBuf>,
     pub disk: Option<PathBuf>,
     pub adt: Option<PathBuf>,
+    pub layout_from: Option<PathBuf>,
     pub ean: Option<PathBuf>,
     pub target: Option<String>,
     /// A declared baseline can prevent a downgrade. It is never boot evidence.
@@ -79,11 +123,13 @@ pub struct StageArgs {
     pub board_id: Option<String>,
     pub chip_id: Option<String>,
     pub apticket: Option<PathBuf>,
+    pub signer_sha256: Option<[u8; 32]>,
     pub allow_same_version: bool,
     pub output: Option<PathBuf>,
     pub stage_isc_image: Option<PathBuf>,
     pub stage_ean_image: Option<PathBuf>,
     pub swap_ean: bool,
+    pub selection: Selection,
 }
 
 /// Logical destination bucket for a BuildManifest component, derived purely
@@ -98,6 +144,7 @@ pub enum ComponentRole {
     SepPatches,
     SystemRecovery,
     PeripheralFtab,
+    FirmwareUpdate,
     Other,
 }
 
@@ -111,6 +158,7 @@ impl ComponentRole {
             ComponentRole::SepFirmware => "sep-firmware",
             ComponentRole::SepPatches => "sep-patches",
             ComponentRole::SystemRecovery => "system-recovery",
+            ComponentRole::FirmwareUpdate => "fud-im4p",
             ComponentRole::PeripheralFtab => "peripheral-ftab",
             ComponentRole::Other => "other",
         }
@@ -125,6 +173,7 @@ impl ComponentRole {
                 | ComponentRole::EanNonEssential
                 | ComponentRole::SepFirmware
                 | ComponentRole::SepPatches
+                | ComponentRole::FirmwareUpdate
         )
     }
 }
@@ -191,6 +240,12 @@ pub struct NandSnapshotBundle {
 
 /// Complete, verified offline staging plan produced by `prepare_stage()`.
 pub struct PreparedStage {
+    measured: Option<(JsonValue, JsonValue)>,
+    ota_boot: archive::BootObjects,
+    ota_requirements: Option<JsonValue>,
+    metadata: Option<metadata::Metadata>,
+    unselected: Vec<(String, Option<Vec<u8>>)>,
+    peripherals: peripheral::Checks,
     pub facts: Facts,
     pub verdict: Verdict,
     pub target_floor: String,
@@ -206,6 +261,7 @@ pub struct PreparedStage {
     pub personalized: bool,
     pub boot_manifest_hash: Option<[u8; 48]>,
     pub apticket_bytes: Option<Vec<u8>>,
+    checked_signer: Option<[u8; 32]>,
     pub components: Vec<VerifiedComponent>,
     pub ean_slot_plan: Option<EanSlotPlan>,
     pub ean_ifw_bundle: Option<Vec<u8>>,
@@ -289,6 +345,73 @@ fn read_ean_inner_header(
     })
 }
 
+pub(crate) fn tag_name(component: &VerifiedComponent) -> Result<&str> {
+    component
+        .tag
+        .as_ref()
+        .and_then(|tag| std::str::from_utf8(tag).ok())
+        .ok_or_else(|| crate::Error::Refused("missing IM4P tag".into()))
+}
+
+/// A BuildManifest dictionary has no reliable storage order. Use the order
+/// read from the SFR-matching bundle and reject any change in membership.
+pub(crate) fn ordered_ean<'a>(
+    order: &[String],
+    images: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<Vec<&'a [u8]>> {
+    let mut by_tag = BTreeMap::new();
+    for (tag, image) in images {
+        if by_tag.insert(tag, image).is_some() {
+            refuse!("duplicate EAN object {tag}");
+        }
+    }
+    let mut result = Vec::new();
+    for tag in order {
+        let Some(bytes) = by_tag.remove(tag.as_str()) else {
+            refuse!("missing or duplicate EAN object in observed layout: {tag}");
+        };
+        result.push(bytes);
+    }
+    if !by_tag.is_empty() {
+        refuse!("additional EAN objects without an observed position");
+    }
+    Ok(result)
+}
+
+fn ordered_fixture_ean<'a>(
+    components: &'a [VerifiedComponent],
+    role: ComponentRole,
+    key: &str,
+    (path, summary, hash): (&Path, &EanSummary, &[u8; 48]),
+) -> Result<Vec<&'a [u8]>> {
+    let mut objects = Vec::new();
+    for c in components.iter().filter(|c| c.role == role) {
+        let Some(img) = c.stitched_img4.as_deref() else {
+            refuse!("missing personalized EAN object")
+        };
+        objects.push((tag_name(c)?, img));
+    }
+    if objects.len() <= 1 {
+        return Ok(objects.into_iter().map(|(_, v)| v).collect());
+    }
+    let Some(entry) = summary.entries.iter().find(|e| e.key == key) else {
+        refuse!("no installed {key} layout for multi-object staging");
+    };
+    if entry.size > 32 << 20 {
+        refuse!("EAN {key} bundle exceeds the inspection limit");
+    }
+    let mut file = open_ean_fixture(path, false)?;
+    checked_ean_header(&mut file, summary)?;
+    let mut raw = vec![0; entry.size as usize];
+    file.seek(SeekFrom::Start(entry.offset.into()))?;
+    file.read_exact(&mut raw)?;
+    if crc32(0, &raw) != entry.payload_crc {
+        refuse!("EAN {key} changed after planning");
+    }
+    let observed = sysfw::nor::decode_ean(&raw, hash)?;
+    ordered_ean(&observed.tags, objects.into_iter())
+}
+
 /// Build an EAN v1 inner bundle (`ifw1`/`ifw2` or `nefw`):
 /// 32-byte header + boot-manifest hash + concatenated IMG4 payloads, zero-padded
 /// to a 4 KiB boundary.
@@ -337,6 +460,28 @@ pub fn build_ean_inner_bundle(
         cursor += obj.len();
     }
     Ok(out)
+}
+
+fn primary_snapshot(
+    components: &[VerifiedComponent],
+    capacity: Option<u64>,
+) -> Result<NandSnapshotBundle> {
+    let mut images = Vec::new();
+    for c in components.iter().filter(|c| {
+        matches!(
+            c.role,
+            ComponentRole::PrimaryBoot | ComponentRole::SecondaryBoot
+        )
+    }) {
+        let Some(bytes) = c.stitched_img4.as_deref() else {
+            refuse!("missing personalized NAND object");
+        };
+        if images.len() >= NAND_DESC_MAX_IMAGES {
+            refuse!("too many NAND images")
+        }
+        images.push(((images.len() + 1) as u8, bytes));
+    }
+    build_nand_snapshot(&images, capacity)
 }
 
 /// Build the PCIe NAND (`0x0e`) combined image stream (each image padded to
@@ -526,6 +671,7 @@ pub(super) fn matching_ifw(
             key: entry.key.clone(),
             generation: header.generation,
             matches_sfr: header.boot_manifest_hash == recorded.as_slice(),
+            ticket_digest: header.boot_manifest_hash.try_into().unwrap(),
         });
     }
     let mut readback = [0; EAN_HEADER_LEN];
@@ -667,7 +813,10 @@ const MAX_TICKET_BYTES: u64 = 1 << 20; // Same limit as tss::identity_from_isc.
 
 /// PlistValue::get returns the first matching key. Reject ambiguous inputs
 /// before consulting fields that determine what will be staged.
-fn unique_dict<'a>(v: &'a PlistValue, label: &str) -> Result<&'a [(String, PlistValue)]> {
+pub(crate) fn unique_dict<'a>(
+    v: &'a PlistValue,
+    label: &str,
+) -> Result<&'a [(String, PlistValue)]> {
     let Some(entries) = v.as_dict() else {
         refuse!("BuildManifest {label} is not a dictionary");
     };
@@ -712,7 +861,12 @@ pub(crate) fn open_manifest(zip: &Archive) -> Result<(PlistValue, &'static str)>
     if entry.is_symlink() || entry.size > MAX_MANIFEST_BYTES {
         refuse!("archive has a symlink or oversized BuildManifest");
     }
-    let manifest = plist::parse_any(&zip.read(entry)?)?;
+    let raw = zip.read(entry)?;
+    let manifest = if prefix.is_empty() {
+        plist::parse_any(&raw)?
+    } else {
+        plist::parse_ota_manifest(&raw)?
+    };
     unique_dict(&manifest, "root")?;
     Ok((manifest, prefix))
 }
@@ -733,6 +887,7 @@ pub(crate) fn select_update_identity<'a>(
         refuse!("BuildManifest has too many BuildIdentities");
     }
     let mut selected = None;
+    let mut os_update = None;
     for id in ids {
         unique_dict(id, "BuildIdentity")?;
         let Some(info) = id.get("Info") else {
@@ -751,17 +906,50 @@ pub(crate) fn select_update_identity<'a>(
         if board_chip.is_some_and(|hw| hw != (board, chip)) {
             continue;
         }
+        // Apple's Mac OTA includes two Update identities for a single
+        // board. Never choose by array position or by the word Update
+        // alone. An OS-only identity cannot supply the SFR boot pair.
+        if info.string_at(&["Variant"]) == Some("macOS Customer Software Update") {
+            let Some(entries) = id.get("Manifest") else {
+                refuse!("missing OS Update manifest")
+            };
+            unique_dict(entries, "OS Update manifest")?;
+            if entries.get("LLB").is_some()
+                || entries.get("ANS").is_some()
+                || os_update.replace((board, chip, class)).is_some()
+            {
+                refuse!("ambiguous or conflicting OS-only Update identity");
+            }
+            continue;
+        }
         if selected.replace(id).is_some() {
             refuse!(
                 "archive has multiple matching Update BuildIdentities; narrow with --isc or --board-id/--chip-id/--device-class"
             );
         }
     }
-    selected.ok_or_else(|| {
+    let selected = selected.ok_or_else(|| {
         crate::Error::Refused(
             "archive has no matching Update BuildIdentity for the target hardware".into(),
         )
-    })
+    })?;
+    if let Some((board, chip, class)) = os_update {
+        let Some(entries) = selected.get("Manifest") else {
+            refuse!("missing SFR Update manifest")
+        };
+        unique_dict(entries, "SFR Update manifest")?;
+        if selected.string_at(&["Info", "Variant"]) != Some("Customer Software Update")
+            || selected.string_at(&["Info", "DeviceClass"]) != Some(class)
+            || parse_u64(manifest_text(selected, "ApBoardID")?, "ApBoardID")? != board
+            || parse_u64(manifest_text(selected, "ApChipID")?, "ApChipID")? != chip
+            || ["LLB", "ANS", "SEP"]
+                .iter()
+                .any(|k| entries.get(k).is_none())
+        {
+            refuse!("mismatched macOS and SFR Update identities");
+        }
+    }
+    Ok(selected)
 }
 
 /// The cache and offline stage must select and validate the same Update image.
@@ -844,14 +1032,18 @@ pub(super) fn check_download_payloads(
     manifest: &PlistValue,
     pair: (u64, u64),
     facts: &Facts,
-) -> Result<usize> {
+    selection: Selection,
+) -> Result<(usize, JsonValue)> {
     let update = checked_update(manifest, Some(pair), None, facts)?;
-    Ok(verify_components(zip, "", update.entries, None)?.len())
+    let count =
+        verify_components(zip, "", update.entries, None, selection != Selection::Core)?.len();
+    let packages = selection.inspect(zip, "", update.entries)?;
+    Ok((count, JsonValue::Object(packages.reports)))
 }
 
 /// Verify identity and property types only. No live nonce or authorization is
 /// available in an offline rehearsal, including when an iSC image is supplied.
-fn verify_stage_ticket(
+pub(crate) fn verify_stage_ticket(
     bytes: &[u8],
     board: u64,
     chip: u64,
@@ -885,9 +1077,8 @@ fn verify_stage_ticket(
 }
 
 fn read_stage_ticket(path: &Path) -> Result<Vec<u8>> {
-    require_regular_file(path, "--apticket")?;
     let mut bytes = Vec::new();
-    File::open(path)?
+    bundle::open_regular(path, MAX_TICKET_BYTES)?
         .take(MAX_TICKET_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_TICKET_BYTES {
@@ -913,6 +1104,7 @@ fn validate_component_info(key: &str, entry: &PlistValue) -> Result<ComponentRol
         unique_dict(info, "component Info")?;
         for flag in [
             "IsFTAB",
+            "IsFUDFirmware",
             "IsiBootEANFirmware",
             "IsiBootNonEssentialFirmware",
             "IsFirmwarePayload",
@@ -946,13 +1138,28 @@ fn verify_components(
     prefix: &str,
     manifest: &PlistValue,
     ticket: Option<(&Manifest, &[u8])>,
+    include_fud: bool,
 ) -> Result<Vec<VerifiedComponent>> {
     let entries = unique_dict(manifest, "Update Manifest")?;
     let mut components = Vec::new();
     let mut tags = BTreeSet::new();
     let mut remaining = MAX_STAGE_BYTES;
     for (key, entry) in entries {
-        let role = validate_component_info(key, entry)?;
+        let mut role = validate_component_info(key, entry)?;
+        // This flag also covers filesystem metadata, trust caches and
+        // restore-only assets. Only opt in to Update firmware IM4Ps here.
+        if include_fud
+            && role == ComponentRole::Other
+            && !key.starts_with("Restore")
+            && !key.contains(",Restore")
+            && let Some(info) = entry.get("Info")
+            && info.get("IsFUDFirmware").and_then(PlistValue::as_bool) == Some(true)
+            && info
+                .string_at(&["Path"])
+                .is_some_and(|p| p.starts_with("Firmware/") && p.ends_with(".im4p"))
+        {
+            role = ComponentRole::FirmwareUpdate;
+        }
         if !role.requires_im4p_payload() {
             continue;
         }
@@ -1064,6 +1271,18 @@ fn verify_components(
 /// Verify and prepare all system firmware staging artifacts without mutating
 /// any live hardware.
 pub fn prepare_stage(args: &StageArgs) -> Result<PreparedStage> {
+    if args.layout_from.is_some()
+        && (args.adt.is_some()
+            || args.ean.is_some()
+            || args.isc.is_some()
+            || args.disk.is_some()
+            || (args.apticket.is_some() && args.selection == Selection::Core)
+            || args.allow_same_version
+            || args.current.is_none()
+            || args.ipsw.contains("://"))
+    {
+        return Err(crate::Error::Usage("--layout-from needs --current and a local IPSW without fixtures or a same-version override. Add --include-fud or --include-peripherals for a ticket".into()));
+    }
     for (source, destination, flag) in [
         (&args.isc, &args.stage_isc_image, "--isc"),
         (&args.ean, &args.stage_ean_image, "--ean"),
@@ -1091,32 +1310,138 @@ pub fn prepare_stage(args: &StageArgs) -> Result<PreparedStage> {
         args.disk.as_deref(),
         args.ean.as_deref(),
     )?;
-    prepare_with_facts(args, facts)
+    let mut prep = prepare_with_facts(args, facts)?;
+    if let Some(path) = &args.layout_from {
+        layout::bind(&mut prep, path)?;
+    }
+    Ok(prep)
 }
 
-/// Verify a local candidate against a read-only inventory. This path cannot
-/// take a ticket, publish a bundle, or open an inventory source for writing.
+/// Match the exact installed release to independently read IPSW members.
+/// No use of the current ticket to prepare or sign a different build.
+pub(super) fn verify_installed(
+    facts: &Facts,
+    path: &str,
+    wanted: (&str, &str),
+    nor: &sysfw::nor::Report,
+    selection: Selection,
+) -> Result<JsonValue> {
+    require_regular_file(Path::new(path), "--ipsw")?;
+    if !facts
+        .sfr
+        .as_ref()
+        .is_some_and(|v| (v.version.as_str(), v.build.as_str()) == wanted)
+    {
+        refuse!("reference requires the installed SFR version and build");
+    }
+    let prep = prepare_with_facts(
+        &StageArgs {
+            ipsw: path.into(),
+            target: Some(wanted.0.into()),
+            allow_same_version: true,
+            selection,
+            ..StageArgs::default()
+        },
+        facts.clone(),
+    )?;
+    if (prep.ipsw_version.as_str(), prep.ipsw_build.as_str()) != wanted {
+        refuse!("reference IPSW does not match the exact installed release");
+    }
+    let Some(metadata) = &prep.metadata else {
+        refuse!("reference IPSW must include the complete release metadata");
+    };
+    let plan = build_plan_json(&prep, &[]);
+    if plan.str_field("expected_iboot").is_none()
+        || plan.str_field("expected_iboot") != facts.chosen_iboot1.as_deref()
+    {
+        refuse!("reference LLB disagrees with running iBoot1");
+    }
+    let mut result = nor.reference(&prep.components, &metadata.files)?;
+    let coverage = nor.coverage(&prep.components, &prep.unselected, &prep.ota_boot)?;
+    if let Some(req) = &prep.ota_requirements {
+        nor.check_ota_ticket(&plan)?;
+        result
+            .as_object_mut()
+            .unwrap()
+            .insert("ota_ticket_requirements".into(), req.clone());
+    }
+    result
+        .as_object_mut()
+        .unwrap()
+        .insert("manifest_coverage".into(), coverage);
+    Ok(result)
+}
+
+/// Verify a local candidate against a read-only inventory. A supplied
+/// ticket is checked in memory. This path cannot request one, publish
+/// a bundle or open a device for writing.
 pub(super) fn preview_upgrade(
     facts: &Facts,
     path: &str,
     target: Option<&str>,
     build: Option<&str>,
+    nor: Option<&sysfw::nor::Report>,
+    selection: Selection,
+    apticket: Option<&Path>,
 ) -> Result<JsonValue> {
     require_regular_file(Path::new(path), "--ipsw")?;
     if facts.system_firmware().is_none() {
         refuse!("cannot check a candidate without an installed system firmware version");
     }
+    if apticket.is_some()
+        && (nor.is_none()
+            || facts.isc_identity.is_none()
+            || facts.boot_sfr_match() != Some(true)
+            || selection == Selection::Core)
+    {
+        refuse!(
+            "a supplied update ticket requires a measured SFR identity and expanded firmware selection"
+        );
+    }
     let args = StageArgs {
         ipsw: path.into(),
+        selection,
+        apticket: apticket.map(Path::to_owned),
         target: target.map(str::to_owned),
         ..StageArgs::default()
     };
-    let prep = prepare_with_facts(&args, facts.clone())?;
+    let mut prep = prepare_with_facts(&args, facts.clone())?;
     if target.is_some_and(|v| v != prep.ipsw_version) || build.is_some_and(|b| b != prep.ipsw_build)
     {
         refuse!("candidate does not match the requested release");
     }
-    Ok(build_plan_json(&prep, &[]))
+    let mut plan = build_plan_json(&prep, &[]);
+    if let Some(report) = nor {
+        let Some(iboot) = plan.str_field("expected_iboot") else {
+            refuse!("NOR candidate has no recognizable LLB version");
+        };
+        let boot_version = |name: &str| crate::firmware::parse_iboot_version(name);
+        let current = facts.chosen_iboot1.as_deref().and_then(boot_version);
+        let expected = boot_version(iboot);
+        if !matches!((current,expected),(Some(a),Some(b)) if !sysfw::iboot_lt(&b,&a)) {
+            refuse!(
+                "candidate boot firmware is older than the running iBoot1 or cannot be compared"
+            );
+        }
+        let coverage = report.candidate(&prep.components)?;
+        if let Some(measured) = report.measured(facts)? {
+            let projection = layout::project(&measured, &plan)?;
+            if prep.personalized {
+                layout::assemble(&mut prep, &projection)?;
+                plan.as_object_mut().unwrap().insert(
+                    "supplied_ticket_matches_device".into(),
+                    JsonValue::Bool(true),
+                );
+            }
+            plan.as_object_mut()
+                .unwrap()
+                .insert("storage_projection".into(), projection);
+        }
+        plan.as_object_mut()
+            .unwrap()
+            .insert("storage_comparison".into(), coverage);
+    }
+    Ok(plan)
 }
 
 fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
@@ -1256,6 +1581,26 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         .as_deref()
         .map(read_stage_ticket)
         .transpose()?;
+    // Only a real inspection or a layout rehearsal can enter the measured
+    // ticket path. A saved report can never supply the live device identity.
+    let live = facts.boot_sfr_match() == Some(true);
+    let measured = live || args.layout_from.is_some();
+    let checked_signer = match args.signer_sha256.as_ref() {
+        pin if pin.is_some() || (measured && apticket_bytes.is_some()) => {
+            let Some(bytes) = apticket_bytes.as_deref() else {
+                refuse!("a pinned signer requires --apticket")
+            };
+            let signer = image4::signature::check(bytes, pin)?;
+            if measured && !image4::signature::is_pinned(&signer) {
+                refuse!("unrecognized signing certificate for a measured J313 ticket");
+            }
+            if live {
+                layout::refuse_installed_ticket(&facts, &sha384(bytes))?;
+            }
+            Some(signer)
+        }
+        _ => None,
+    };
     let parsed_ticket = apticket_bytes
         .as_deref()
         .map(|bytes| {
@@ -1273,6 +1618,27 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         prefix,
         entries,
         parsed_ticket.as_ref().zip(apticket_bytes.as_deref()),
+        args.selection != Selection::Core,
+    )?;
+    let (ota_boot, ota_requirements) = if prefix == "AssetData/boot/"
+        && variant == "Customer Software Update"
+        && device_class == "j313ap"
+        && args.selection != Selection::Core
+    {
+        let files = archive::check_ota(&zip, entries, &components, parsed_ticket.as_ref())?;
+        let requirements = ota::requirements(entries, &components, &files)?;
+        (files, Some(requirements))
+    } else {
+        (BTreeMap::new(), None)
+    };
+    let peripherals = args.selection.inspect(&zip, prefix, entries)?;
+    let metadata = metadata::load(
+        &zip,
+        prefix,
+        &ipsw_version,
+        &ipsw_build,
+        restore_long_version.as_deref(),
+        &components,
     )?;
     let boot_manifest_hash = apticket_bytes.as_deref().map(sha384);
 
@@ -1296,30 +1662,31 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
     let mut nor_regions = Vec::new();
 
     if let (Some(bmh), Some(plan)) = (&boot_manifest_hash, &ean_slot_plan) {
-        let ifw_objs: Vec<&[u8]> = components
-            .iter()
-            .filter(|c| c.role == ComponentRole::EanFirmware)
-            .filter_map(|c| c.stitched_img4.as_deref())
-            .collect();
-        if !ifw_objs.is_empty() {
-            ean_ifw_bundle = Some(build_ean_inner_bundle(
-                plan.next_ifw_generation,
-                bmh,
-                &ifw_objs,
-            )?);
-        }
-        let nefw_objs: Vec<&[u8]> = components
-            .iter()
-            .filter(|c| c.role == ComponentRole::EanNonEssential)
-            .filter_map(|c| c.stitched_img4.as_deref())
-            .collect();
-        if !nefw_objs.is_empty() {
-            ean_nefw_bundle = Some(build_ean_inner_bundle(
-                plan.next_nefw_generation,
-                bmh,
-                &nefw_objs,
-            )?);
-        }
+        let layout = match (
+            args.ean.as_deref(),
+            facts.ean_summary.as_ref(),
+            facts.sfr_ticket_sha384.as_ref(),
+        ) {
+            (Some(path), Some(summary), Some(hash)) => (path, summary, hash),
+            _ => refuse!("missing installed EAN layout"),
+        };
+        let bundle = |key: &str, role, generation| -> Result<Option<Vec<u8>>> {
+            let objects = ordered_fixture_ean(&components, role, key, layout)?;
+            if objects.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(build_ean_inner_bundle(generation, bmh, &objects)?))
+        };
+        ean_ifw_bundle = bundle(
+            &plan.preserve_key,
+            ComponentRole::EanFirmware,
+            plan.next_ifw_generation,
+        )?;
+        ean_nefw_bundle = bundle(
+            "nefw",
+            ComponentRole::EanNonEssential,
+            plan.next_nefw_generation,
+        )?;
     }
 
     if let Some(adt) = &facts.adt_storage {
@@ -1339,35 +1706,20 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
                         "a NAND fixture needs a known 0x0e capacity and combined-image support in the ADT"
                     );
                 }
-                let primary: Vec<(u8, &[u8])> = components
-                    .iter()
-                    .filter(|c| {
-                        matches!(
-                            c.role,
-                            ComponentRole::PrimaryBoot | ComponentRole::SecondaryBoot
-                        )
-                    })
-                    .enumerate()
-                    .filter_map(|(i, c)| {
-                        let bytes = c.stitched_img4.as_deref()?;
-                        Some(((i + 1) as u8, bytes))
-                    })
-                    .collect();
-                if !primary.is_empty() {
-                    nand_snapshot = Some(build_nand_snapshot(&primary, fw_bytes)?);
+                if apticket_bytes.is_some() {
+                    nand_snapshot = Some(primary_snapshot(&components, fw_bytes)?);
                 }
             }
             BootBackend::SpiNor(fw) => {
-                // Aggregate size is only a necessary condition. The map alone
-                // cannot identify a safe slot or a candidate-header layout.
-                let required: u64 = components
-                    .iter()
-                    .filter(|c| c.role == ComponentRole::PrimaryBoot)
-                    .map(|c| c.stitched_img4.as_ref().unwrap_or(&c.raw_bytes).len() as u64)
-                    .sum();
-                if required > fw.bytes {
-                    refuse!("primary boot payloads exceed the disjoint ADT firmware regions");
+                let j313 = nor::is_j313(&device_class, board_id, chip_id)?;
+                if j313
+                    && (adt.nor_regions != sysfw::nor::J313_REGIONS
+                        || !fw.has_syscfg
+                        || !fw.has_anvram)
+                {
+                    refuse!("unexpected J313 NOR layout");
                 }
+                nor::check_size(j313, fw.bytes, &components)?;
                 nor_regions = adt.nor_regions.clone();
             }
             BootBackend::Unknown => {}
@@ -1380,7 +1732,31 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
     if args.stage_isc_image.is_some() && facts.isc_identity.is_none() {
         refuse!("staging iSCPreboot requires an existing device identity");
     }
-    Ok(PreparedStage {
+    let mut selected: BTreeSet<_> = components.iter().map(|c| c.manifest_key.as_str()).collect();
+    for key in peripherals.reports.keys() {
+        if !selected.insert(key) {
+            refuse!("ambiguous IM4P and peripheral classification for {key}");
+        }
+    }
+    let unselected = unique_dict(entries, "Update Manifest")?
+        .iter()
+        .filter(|(name, _)| !selected.contains(name.as_str()))
+        .map(|(name, entry)| {
+            let digest = entry
+                .get("Digest")
+                .and_then(PlistValue::as_data)
+                .filter(|d| matches!(d.len(), 32 | 48))
+                .map(<[u8]>::to_vec);
+            (name.clone(), digest)
+        })
+        .collect();
+    let prep = PreparedStage {
+        measured: None,
+        ota_boot,
+        ota_requirements,
+        peripherals,
+        unselected,
+        metadata,
         facts,
         verdict,
         target_floor,
@@ -1396,13 +1772,20 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         personalized: apticket_bytes.is_some(),
         boot_manifest_hash,
         apticket_bytes,
+        checked_signer,
         components,
         ean_slot_plan,
         ean_ifw_bundle,
         ean_nefw_bundle,
         nand_snapshot,
         nor_regions,
-    })
+    };
+    if prep.ota_requirements.is_some()
+        && let Some(signed) = parsed_ticket.as_ref()
+    {
+        ota::check(&build_plan_json(&prep, &[]), signed)?;
+    }
+    Ok(prep)
 }
 
 /// Build `SystemVersion.plist` XML bytes for `SFR/proposed/`.
@@ -1434,20 +1817,28 @@ fn build_restore_version_plist(version: &str, build: &str, long_version: Option<
 
 /// Collect the exact file set destined for `iSCPreboot/SFR/proposed/`.
 fn sfr_proposed_files(prep: &PreparedStage) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut out = vec![
-        (
-            "SystemVersion.plist".into(),
-            build_system_version_plist(&prep.ipsw_version, &prep.ipsw_build),
-        ),
-        (
-            "RestoreVersion.plist".into(),
-            build_restore_version_plist(
-                &prep.ipsw_version,
-                &prep.ipsw_build,
-                prep.restore_long_version.as_deref(),
+    let mut out: Vec<(String, Vec<u8>)> = if let Some(metadata) = &prep.metadata {
+        metadata
+            .files
+            .iter()
+            .map(|(name, bytes)| ((*name).into(), bytes.clone()))
+            .collect()
+    } else {
+        vec![
+            (
+                "SystemVersion.plist".into(),
+                build_system_version_plist(&prep.ipsw_version, &prep.ipsw_build),
             ),
-        ),
-    ];
+            (
+                "RestoreVersion.plist".into(),
+                build_restore_version_plist(
+                    &prep.ipsw_version,
+                    &prep.ipsw_build,
+                    prep.restore_long_version.as_deref(),
+                ),
+            ),
+        ]
+    };
     let Some(ticket) = &prep.apticket_bytes else {
         refuse!("an SFR fixture requires a checked ticket");
     };
@@ -1803,6 +2194,48 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
     root.insert("live_commit_ready".into(), JsonValue::Bool(false));
     root.insert("action".into(), JsonValue::Str("stage".into()));
     root.insert(
+        "peripheral_checks".into(),
+        JsonValue::Object(prep.peripherals.reports.clone()),
+    );
+    root.insert(
+        "unselected_manifest_keys".into(),
+        JsonValue::Array(
+            prep.unselected
+                .iter()
+                .map(|(k, _)| JsonValue::Str(k.clone()))
+                .collect(),
+        ),
+    );
+    root.insert(
+        "ipsw_metadata".into(),
+        JsonValue::Bool(prep.metadata.is_some()),
+    );
+    if let Some(req) = &prep.ota_requirements {
+        root.insert("ota_ticket_requirements".into(), req.clone());
+    }
+    if !prep.ota_boot.is_empty() {
+        let extra = prep
+            .ota_boot
+            .iter()
+            .map(|(tag, (key, digest))| {
+                (
+                    tag.clone(),
+                    JsonValue::Object(BTreeMap::from([
+                        ("key".into(), JsonValue::Str(key.clone())),
+                        ("sha384".into(), JsonValue::Str(hex(digest))),
+                    ])),
+                )
+            })
+            .collect();
+        root.insert("additional_ota_objects".into(), JsonValue::Object(extra));
+    }
+    if let Some(metadata) = &prep.metadata {
+        root.insert(
+            "declared_boot_paths".into(),
+            JsonValue::Object(metadata.paths.clone()),
+        );
+    }
+    root.insert(
         "verdict".into(),
         JsonValue::Str(prep.verdict.label().into()),
     );
@@ -1852,6 +2285,22 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
         "ticket_digests_checked".into(),
         JsonValue::Bool(prep.personalized),
     );
+    if let Some(hash) = prep.checked_signer {
+        root.insert("checked_signer_sha256".into(), JsonValue::Str(hex(&hash)));
+        if let Some(ticket) = prep.apticket_bytes.as_deref()
+            && image4::signature::is_pinned(&hash)
+        {
+            root.insert(
+                "supplied_ticket_sha256".into(),
+                JsonValue::Str(hex(&sha256(ticket))),
+            );
+            root.insert(
+                "supplied_ticket_bytes".into(),
+                JsonValue::Int(ticket.len() as i64),
+            );
+            root.insert("nonce_freshness_verified".into(), JsonValue::Bool(false));
+        }
+    }
     root.insert("apple_signature_verified".into(), JsonValue::Bool(false));
     root.insert("installation_authorized".into(), JsonValue::Bool(false));
     root.insert(
@@ -1866,11 +2315,17 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
     );
 
     let backend_str = match prep.facts.adt_storage.as_ref().map(|a| a.boot_backend()) {
+        _ if prep.measured.is_some() => "spi-nor",
         Some(BootBackend::PcieNand { .. }) => "pcie-nand",
         Some(BootBackend::SpiNor(_)) => "spi-nor",
         _ => "unknown",
     };
     root.insert("boot_backend".into(), JsonValue::Str(backend_str.into()));
+
+    if let Some((measured, projection)) = &prep.measured {
+        root.insert("reported_layout".into(), measured.clone());
+        root.insert("storage_projection".into(), projection.clone());
+    }
 
     if let Some(plan) = &prep.ean_slot_plan {
         let mut ean_obj = BTreeMap::new();
@@ -1928,6 +2383,9 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
             })
             .collect();
         root.insert("nor_regions".into(), JsonValue::Array(regs));
+        if prep.device_class.eq_ignore_ascii_case("j313ap") {
+            root.insert("nor_slot_model".into(), nor::slot_model());
+        }
     }
 
     let comp_arr: Vec<JsonValue> = prep
@@ -1974,7 +2432,11 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
         .collect();
     root.insert("artifacts".into(), JsonValue::Array(art_arr));
 
-    let gates: Vec<JsonValue> = OPEN_LIVE_COMMIT_GATES
+    let mut unmet = open_live_commit_gates(&prep.facts);
+    if prep.measured.is_some() {
+        unmet[0] = "M2a-storage: Reported J313 SPI NOR layout only. No verified live NOR and EAN transaction.";
+    }
+    let gates: Vec<JsonValue> = unmet
         .iter()
         .map(|g| JsonValue::Str((*g).to_string()))
         .collect();
@@ -2013,7 +2475,14 @@ pub fn print_stage_summary(prep: &PreparedStage) {
         Some(BootBackend::Unknown) => {
             println!("  boot backend (ADT): unknown, no populated firmware map")
         }
+        None if prep.measured.is_some() => println!("  Reported boot backend is J313 SPI NOR"),
         None => println!("  boot backend (ADT): not provided (--adt)"),
+    }
+    if let Some((_, projection)) = &prep.measured {
+        println!(
+            "  Estimated sizes from the supplied report\n{}",
+            projection.to_pretty_string()
+        );
     }
     if let Some(plan) = &prep.ean_slot_plan {
         println!(
@@ -2072,7 +2541,7 @@ pub fn print_stage_summary(prep: &PreparedStage) {
         );
     }
     println!("  open gates before live Mac writes:");
-    for gate in OPEN_LIVE_COMMIT_GATES {
+    for gate in open_live_commit_gates(&prep.facts) {
         println!("    - {gate}");
     }
 }

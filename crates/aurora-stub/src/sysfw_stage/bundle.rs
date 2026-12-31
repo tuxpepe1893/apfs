@@ -2,6 +2,9 @@
 //! Publish one self-contained rehearsal. Inputs are immutable. If staging
 //! stops before the final directory rename the old images remain usable.
 
+mod recheck;
+pub(crate) use recheck::against_ipsw;
+
 use super::{
     ComponentRole, JsonValue, PreparedStage, StageArgs, build_plan_json, require_regular_file,
     sfr_proposed_files, stage_ean_image_fixture, stage_isc_image_fixture,
@@ -36,7 +39,12 @@ pub(super) fn component_name(key: &str) -> Result<()> {
 
 fn artifact_name(rel: &str) -> Result<()> {
     match rel {
-        "sfr-proposed/SystemVersion.plist"
+        s if super::peripheral::timer_path(s) => Ok(()),
+        "metadata/SystemVersion.plist"
+        | "metadata/RestoreVersion.plist"
+        | "metadata/bootcaches.plist"
+        | "sfr-proposed/bootcaches.plist"
+        | "sfr-proposed/SystemVersion.plist"
         | "sfr-proposed/RestoreVersion.plist"
         | "sfr-proposed/apticket.der"
         | "sfr-proposed/sep-firmware.img4"
@@ -50,6 +58,8 @@ fn artifact_name(rel: &str) -> Result<()> {
         _ => {
             let Some(key) = rel
                 .strip_prefix("nor/")
+                .or_else(|| rel.strip_prefix("boot-objects/"))
+                .or_else(|| rel.strip_prefix("fud/"))
                 .and_then(|s| s.strip_suffix(".img4"))
                 .or_else(|| {
                     rel.strip_prefix("payloads/")
@@ -63,7 +73,7 @@ fn artifact_name(rel: &str) -> Result<()> {
     }
 }
 
-fn open_regular(path: &Path, limit: u64) -> Result<File> {
+pub(crate) fn open_regular(path: &Path, limit: u64) -> Result<File> {
     require_regular_file(path, "staging artifact")?;
     let file = OpenOptions::new()
         .read(true)
@@ -195,28 +205,37 @@ fn copy_fixture(source: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Result<JsonValue> {
-    // Validate every archive-derived filename before creating anything.
-    let mut names = BTreeSet::new();
-    for c in &prep.components {
-        component_name(&c.manifest_key)?;
-        if !names.insert(c.manifest_key.to_ascii_lowercase()) {
-            refuse!("ambiguous firmware component names");
-        }
+// Use the same artifact layout for publication and a fresh reconstruction
+// from source. Copies of user fixtures are verified separately by receipt.
+fn visit_files(
+    prep: &PreparedStage,
+    has_nor: bool,
+    mut write: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    for (name, bytes) in &prep.peripherals.images {
+        write(name, bytes)?;
     }
-
-    let scratch = Scratch::new(out)?;
-    let mut receipts = Vec::new();
-    let mut write = |rel: &str, bytes: &[u8]| -> Result<()> {
-        store(&scratch.path(rel)?, bytes)?;
-        receipts.push((rel.to_string(), hex(&sha256(bytes)), bytes.len()));
-        Ok(())
-    };
     if prep.personalized {
+        for c in prep
+            .components
+            .iter()
+            .filter(|c| c.role == ComponentRole::FirmwareUpdate)
+        {
+            let bytes = c
+                .stitched_img4
+                .as_deref()
+                .ok_or_else(|| Error::Refused("missing FUD IMG4".into()))?;
+            write(&format!("fud/{}.img4", c.manifest_key), bytes)?;
+        }
         for (name, bytes) in sfr_proposed_files(prep)? {
             write(&format!("sfr-proposed/{name}"), &bytes)?;
         }
     } else {
+        if let Some(metadata) = &prep.metadata {
+            for (name, bytes) in &metadata.files {
+                write(&format!("metadata/{name}"), bytes)?;
+            }
+        }
         // Raw IM4Ps are not installable IMG4s. Never put them into an SFR
         // proposal or give them a personalized firmware extension.
         for component in &prep.components {
@@ -236,7 +255,8 @@ pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Res
         write("nand/fw-payload.bin", &nand.payload)?;
         write("nand/snap-desc.bin", &nand.descriptor)?;
     }
-    if prep.personalized && !prep.nor_regions.is_empty() {
+    if prep.personalized && has_nor {
+        let j313 = super::nor::is_j313(&prep.device_class, prep.board_id, prep.chip_id)?;
         for c in prep
             .components
             .iter()
@@ -246,9 +266,31 @@ pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Res
                 .stitched_img4
                 .as_deref()
                 .ok_or_else(|| Error::Refused("missing stitched primary IMG4".into()))?;
-            write(&format!("nor/{}.img4", c.manifest_key), bytes)?;
+            let dir = super::nor::primary_dir(j313, &c.manifest_key, super::tag_name(c)?)?;
+            write(&format!("{dir}/{}.img4", c.manifest_key), bytes)?;
         }
     }
+    Ok(())
+}
+
+pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Result<JsonValue> {
+    // Validate every archive-derived filename before creating anything.
+    let mut names = BTreeSet::new();
+    for c in &prep.components {
+        component_name(&c.manifest_key)?;
+        if !names.insert(c.manifest_key.to_ascii_lowercase()) {
+            refuse!("ambiguous firmware component names");
+        }
+    }
+
+    let scratch = Scratch::new(out)?;
+    let mut receipts = Vec::new();
+    let write = |rel: &str, bytes: &[u8]| -> Result<()> {
+        store(&scratch.path(rel)?, bytes)?;
+        receipts.push((rel.to_string(), hex(&sha256(bytes)), bytes.len()));
+        Ok(())
+    };
+    visit_files(prep, !prep.nor_regions.is_empty(), write)?;
     for (rel, source) in [
         ("fixtures/ean.img", args.stage_ean_image.as_deref()),
         ("fixtures/isc.img", args.stage_isc_image.as_deref()),
@@ -323,6 +365,7 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
     let ean = flag(fixtures, "ean_staged")?;
     let swapped = flag(fixtures, "ean_keys_swapped")?;
     let ean_plan = plan.get("ean_plan");
+    let has_bundles = ean_plan.is_some() || plan.get("reported_layout").is_some();
     if ((isc || ean) && !personalized)
         || (ean && ean_plan.is_none())
         || (swapped
@@ -344,6 +387,9 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
     let mut required = BTreeSet::new();
     let mut keys = BTreeSet::new();
     let mut roles = BTreeSet::new();
+    let j313 = super::nor::check_model(plan)?;
+    super::layout::check(plan, j313)?;
+    let mut nor_tags = BTreeSet::new();
     for c in components {
         let (Some(key), Some(role)) = (c.str_field("key"), c.str_field("role")) else {
             refuse!("missing component key or role");
@@ -358,8 +404,48 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
         roles.insert(role);
         if !personalized {
             required.insert(format!("payloads/{key}.im4p"));
-        } else if plan.get("nor_regions").is_some() && role == ComponentRole::PrimaryBoot.as_str() {
-            required.insert(format!("nor/{key}.img4"));
+        } else if role == ComponentRole::FirmwareUpdate.as_str() {
+            required.insert(format!("fud/{key}.img4"));
+        }
+        if plan.get("nor_regions").is_some() && role == ComponentRole::PrimaryBoot.as_str() {
+            let tag = c.str_field("im4p_tag").unwrap_or_default();
+            let dir = super::nor::primary_dir(j313, key, tag)?;
+            if dir == "nor" {
+                nor_tags.insert(tag);
+            }
+            if personalized {
+                required.insert(format!("{dir}/{key}.img4"));
+            }
+        }
+    }
+    if j313 && nor_tags != BTreeSet::from(["illb", "ansf"]) {
+        refuse!("missing J313 NOR pair in staging plan");
+    }
+    if let Some(packages) = plan.get("peripheral_checks") {
+        let Some(packages) = packages.as_object() else {
+            refuse!("invalid peripheral checks")
+        };
+        for (key, item) in packages {
+            if !keys.insert(key.to_ascii_lowercase())
+                || flag(item, "whole_container_verified")?
+                || flag(item, "ticket_checked")?
+            {
+                refuse!("invalid or ambiguous peripheral check for {key}");
+            }
+            match (key.as_str(), item.str_field("checked")) {
+                ("SE,UpdatePayload", Some("upld-headers"))
+                    if !flag(item, "stream_digests_checked")? => {}
+                ("Baobab,TCON", Some("firmware-descriptor-and-panel-data"))
+                    if !flag(item, "main_payload_verified")? => {}
+                (_, Some("rkos")) => {
+                    let name = format!("peripherals/{key}.rkos");
+                    if !super::peripheral::timer_path(&name) {
+                        refuse!("invalid Timer key")
+                    }
+                    required.insert(name);
+                }
+                _ => refuse!("invalid peripheral digest scope for {key}"),
+            }
         }
     }
     let has = |role: ComponentRole| roles.contains(role.as_str());
@@ -368,6 +454,20 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
         || ean && !has(ComponentRole::EanFirmware)
     {
         refuse!("missing required firmware in staging plan");
+    }
+    if plan.get("ipsw_metadata").is_some() && flag(plan, "ipsw_metadata")? {
+        let prefix = if personalized {
+            "sfr-proposed"
+        } else {
+            "metadata"
+        };
+        for name in [
+            "SystemVersion.plist",
+            "RestoreVersion.plist",
+            "bootcaches.plist",
+        ] {
+            required.insert(format!("{prefix}/{name}"));
+        }
     }
     if personalized {
         for key in [
@@ -384,11 +484,11 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
                 "sfr-proposed/sep-patches.img4",
             ),
             (
-                ean_plan.is_some() && has(ComponentRole::EanFirmware),
+                has_bundles && has(ComponentRole::EanFirmware),
                 "ean/ifw-bundle.bin",
             ),
             (
-                ean_plan.is_some() && has(ComponentRole::EanNonEssential),
+                has_bundles && has(ComponentRole::EanNonEssential),
                 "ean/nefw-bundle.bin",
             ),
             (plan.get("nand_snapshot").is_some(), "nand/fw-payload.bin"),
@@ -470,6 +570,25 @@ pub fn verify(root: &Path) -> Result<JsonValue> {
         if receipt.str_field("sha256") != Some(digest(&path, len)?.as_str()) {
             refuse!("staging artifact checksum mismatch for {rel}");
         }
+        if let Some(key) = rel
+            .strip_prefix("peripherals/")
+            .and_then(|s| s.strip_suffix(".rkos"))
+        {
+            let item = plan
+                .get("peripheral_checks")
+                .and_then(|p| p.get(key))
+                .ok_or_else(|| Error::Refused("missing Timer record".into()))?;
+            let mut raw = Vec::new();
+            open_regular(&path, 32 << 20)?
+                .take((32 << 20) + 1)
+                .read_to_end(&mut raw)?;
+            if raw.len() as u64 != len
+                || item.get("rkos_bytes").and_then(JsonValue::as_u64) != Some(len)
+                || item.str_field("rkos_sha384") != Some(hex(&crate::hash::sha384(&raw)).as_str())
+            {
+                refuse!("Timer image does not match its rkos digest or size")
+            }
+        }
     }
     for item in root.read_dir()? {
         let item = item?;
@@ -497,6 +616,28 @@ pub fn verify(root: &Path) -> Result<JsonValue> {
     }
     if !expected.is_empty() {
         refuse!("incomplete staging directory");
+    }
+    if let Some(hash) = plan.get("checked_signer_sha256") {
+        let pin = hash
+            .as_str()
+            .and_then(crate::hash::parse_hex::<32>)
+            .ok_or_else(|| Error::Refused("invalid signing certificate hash".into()))?;
+        if plan
+            .get("ticket_digests_checked")
+            .and_then(JsonValue::as_bool)
+            != Some(true)
+        {
+            refuse!("a checked signer requires a personalized rehearsal");
+        }
+        let mut ticket = Vec::new();
+        let path = root.join("sfr-proposed/apticket.der");
+        open_regular(&path, super::MAX_TICKET_BYTES)?
+            .take(super::MAX_TICKET_BYTES + 1)
+            .read_to_end(&mut ticket)?;
+        crate::image4::signature::check(&ticket, Some(&pin))?;
+        if plan.get("reported_layout").is_some() {
+            super::layout::check_ticket_receipt(&plan, &ticket)?;
+        }
     }
     Ok(plan)
 }

@@ -243,6 +243,71 @@ impl Archive {
         Ok(out)
     }
 
+    /// Stream a large disk image with a caller-supplied limit. Only the
+    /// final success result means that the length and CRC have been checked.
+    pub(crate) fn stream_image(
+        &self,
+        e: &Entry,
+        limit: u64,
+        mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        use flate2::{Decompress, FlushDecompress, Status};
+        if e.size == 0
+            || e.size > limit
+            || e.compressed == 0
+            || e.compressed > limit
+            || e.is_symlink()
+            || e.is_dir()
+        {
+            return Err(bad("invalid disk image type or size"));
+        }
+        match e.method {
+            0 => return self.copy(e, sink),
+            8 => {}
+            _ => return Err(bad("unsupported disk image compression")),
+        }
+        let start = self.data_at(e)?;
+        let mut decoder = Decompress::new(false);
+        let mut input = vec![0u8; e.compressed.min(1 << 20) as usize];
+        let mut output = vec![0u8; 1 << 20];
+        let mut buf = &[][..];
+        let mut crc = Crc32::default();
+        loop {
+            let read = decoder.total_in();
+            let written = decoder.total_out();
+            if buf.is_empty() && read < e.compressed {
+                let n = (e.compressed - read).min(input.len() as u64) as usize;
+                self.src.read_at(start + read, &mut input[..n])?;
+                buf = &input[..n];
+            }
+            let status = decoder
+                .decompress(buf, &mut output, FlushDecompress::None)
+                .map_err(|_| bad("invalid disk image deflate stream"))?;
+            let n = (decoder.total_out() - written) as usize;
+            let used = (decoder.total_in() - read) as usize;
+            if decoder.total_out() > e.size {
+                return Err(bad("disk image exceeds declared size"));
+            }
+            if n != 0 {
+                crc.update(&output[..n]);
+                sink(&output[..n])?;
+            }
+            if status == Status::StreamEnd {
+                if decoder.total_in() != e.compressed
+                    || decoder.total_out() != e.size
+                    || crc.finish() != e.crc
+                {
+                    return Err(bad("disk image stream length or CRC mismatch"));
+                }
+                return Ok(());
+            }
+            if n == 0 && used == 0 {
+                return Err(bad("truncated disk image deflate stream"));
+            }
+            buf = &buf[used..];
+        }
+    }
+
     /// A stored member, handed to `sink` in order without holding all of it.
     pub fn copy(
         &self,
@@ -444,6 +509,75 @@ pub(crate) mod tests {
         assert!(zip.entry("Firmware/").unwrap().is_dir());
         let names: Vec<_> = zip.under("Bootability/").map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Bootability/Link"]);
+    }
+
+    #[test]
+    fn stream_deflated_disk_across_buffers_and_check_both_lengths() {
+        // Raw DEFLATE stored blocks straddling input and output boundaries.
+        let mut packed = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..20u8 {
+            let len = 63_000u16;
+            packed.push(u8::from(i == 19));
+            packed.extend(len.to_le_bytes());
+            packed.extend((!len).to_le_bytes());
+            packed.extend(std::iter::repeat_n(i, len as usize));
+            expected.extend(std::iter::repeat_n(i, len as usize));
+        }
+        // The member's central directory supplies the size, CRC and method
+        // for this decoder. Leave space after the stream for a trailing byte.
+        let mut wire = archive(&[("image", &packed, 0o100644)]);
+        wire[8..10].copy_from_slice(&8u16.to_le_bytes());
+        let zip = Archive::open(Box::new(Memory(wire))).unwrap();
+        let mut e = zip.entry("image").unwrap().clone();
+        e.method = 8;
+        e.crc = crc32(&expected);
+        e.size = expected.len() as u64;
+        let mut decoded = Vec::new();
+        zip.stream_image(&e, 2 << 20, |b| {
+            assert!(b.len() <= 1 << 20);
+            decoded.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(decoded, expected);
+        for changed in [
+            Entry {
+                size: e.size - 1,
+                ..e.clone()
+            },
+            Entry {
+                size: e.size + 1,
+                ..e.clone()
+            },
+            Entry {
+                compressed: e.compressed - 1,
+                ..e.clone()
+            },
+            Entry {
+                compressed: e.compressed + 1,
+                ..e.clone()
+            },
+            Entry {
+                crc: 0,
+                ..e.clone()
+            },
+            Entry {
+                method: 9,
+                ..e.clone()
+            },
+            Entry {
+                mode: Some(0o120777),
+                ..e.clone()
+            },
+        ] {
+            assert!(zip.stream_image(&changed, 2 << 20, |_| Ok(())).is_err());
+        }
+        assert!(zip.stream_image(&e, 1 << 20, |_| Ok(())).is_err());
+        assert!(
+            zip.stream_image(&e, 2 << 20, |_| Err(bad("abort")))
+                .is_err()
+        );
     }
 
     #[test]

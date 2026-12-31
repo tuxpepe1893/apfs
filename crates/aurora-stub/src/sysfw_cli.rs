@@ -3,6 +3,8 @@
 //! A checked artifact, a recorded release and installation authorization are
 //! separate outcomes. No sysfw action opens a live device for writing.
 
+mod prepare;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -15,8 +17,8 @@ use crate::sysfw_catalog::{self as catalog, Release};
 use crate::{qualify, sysfw_cache, sysfw_health, sysfw_stage as stage};
 
 pub const ACTIONS: &[&str] = &[
-    "status", "plan", "stage", "list", "check", "download", "upgrade", "verify", "recover",
-    "history",
+    "status", "plan", "stage", "list", "check", "download", "prepare", "upgrade", "verify",
+    "recover", "history",
 ];
 
 /// Correctly formed request for an operation whose prerequisites are not met.
@@ -25,7 +27,21 @@ type Object = BTreeMap<String, J>;
 
 pub fn options(action: &str) -> &'static [&'static str] {
     match action {
+        "prepare" => &[
+            "--reference-ota",
+            "--reference-ipsw",
+            "--include-ramdisk",
+            "--inspect-archive",
+            "--cache-dir",
+            "--output",
+            "--offline",
+            "--catalog",
+            "--apticket",
+            "--json",
+        ],
         "status" => &[
+            "--inspect-nor",
+            "--inspect-recovery",
             "--json",
             "--target",
             "--disk",
@@ -45,6 +61,10 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--offline",
         ],
         "stage" => &[
+            "--layout-from",
+            "--signer-sha256",
+            "--include-fud",
+            "--include-peripherals",
             "--json",
             "--current",
             "--target",
@@ -87,6 +107,8 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--fixture-root",
         ],
         "download" => &[
+            "--include-fud",
+            "--include-peripherals",
             "--json",
             "--catalog",
             "--product",
@@ -101,6 +123,16 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--sha256",
         ],
         "verify" => &[
+            "--layout-from",
+            "--inspect-archive",
+            "--restore-ipsw",
+            "--signer-sha256",
+            "--inspect-nor",
+            "--inspect-recovery",
+            "--ipsw",
+            "--include-peripherals",
+            "--include-fud",
+            "--offline",
             "--json",
             "--target",
             "--build",
@@ -114,6 +146,12 @@ pub fn options(action: &str) -> &'static [&'static str] {
         "history" => &["--json", "--bundle"],
         "recover" => &["--json", "--bundle"],
         "upgrade" => &[
+            "--apticket",
+            "--reference-ipsw",
+            "--include-fud",
+            "--include-peripherals",
+            "--inspect-nor",
+            "--inspect-recovery",
             "--json",
             "--ipsw",
             "--build",
@@ -236,6 +274,10 @@ fn inventory(root: &mut Object, f: &Facts, target: &str, verdict: Verdict) {
         "sfr_fallback".into(),
         f.sfr_fallback.as_ref().map_or(J::Null, release),
     );
+    root.insert(
+        "boot_sfr_ticket_match".into(),
+        f.boot_sfr_match().map_or(J::Null, J::Bool),
+    );
     root.insert("pending".into(), J::Bool(f.has_pending_sfr_proposed()));
     root.insert("sfr_proposed".into(), strings(&f.sfr_proposed));
     root.insert(
@@ -337,7 +379,8 @@ fn validate_download(
     release: &Release,
     pair: (u64, u64),
     facts: &Facts,
-) -> Result<usize> {
+    selection: stage::Selection,
+) -> Result<(usize, J)> {
     let location = path
         .to_str()
         .ok_or_else(|| usage("invalid IPSW cache path"))?;
@@ -357,7 +400,7 @@ fn validate_download(
     {
         refuse!("cached restore manifest disagrees with the selected Apple release");
     }
-    stage::check_download_payloads(&archive, &manifest, pair, facts)
+    stage::check_download_payloads(&archive, &manifest, pair, facts, selection)
 }
 
 fn discovery(action: &str, a: &Args) -> Result<u8> {
@@ -464,13 +507,15 @@ fn discovery(action: &str, a: &Args) -> Result<u8> {
                 eprintln!("Checking the cache and verifying the selected IPSW");
             }
             let mut checked = 0;
+            let mut peripherals = J::Object(Object::new());
             let cached = sysfw_cache::download(
                 a.cache_dir.as_deref().unwrap(),
                 r,
                 a.sha256.as_deref(),
                 a.offline,
                 |path| {
-                    checked = validate_download(path, r, pair.unwrap(), &f)?;
+                    (checked, peripherals) =
+                        validate_download(path, r, pair.unwrap(), &f, a.sysfw_selection)?;
                     Ok(())
                 },
             )?;
@@ -478,6 +523,7 @@ fn discovery(action: &str, a: &Args) -> Result<u8> {
             root.insert("bytes".into(), number(Some(cached.size)));
             root.insert("sha256".into(), J::Str(cached.sha256.clone()));
             root.insert("manifest_checked".into(), J::Bool(true));
+            root.insert("peripheral_checks".into(), peripherals);
             root.insert("payload_digests_checked".into(), J::Int(checked as i64));
             root.insert(
                 "sha256_pin_matched".into(),
@@ -521,7 +567,21 @@ fn discovery(action: &str, a: &Args) -> Result<u8> {
     Ok(code)
 }
 
+fn signer_pin(a: &Args) -> Result<Option<[u8; 32]>> {
+    a.signer_sha256
+        .as_deref()
+        .map(|pin| {
+            crate::hash::parse_hex::<32>(pin)
+                .ok_or_else(|| usage("--signer-sha256 requires 64 hex digits"))
+        })
+        .transpose()
+}
+
 fn rehearsal(a: Args) -> Result<u8> {
+    let signer_sha256 = signer_pin(&a)?;
+    if signer_sha256.is_some() && a.apticket.is_none() {
+        return Err(usage("--signer-sha256 requires --apticket for stage"));
+    }
     if a.mode == Some(Mode::DryRun)
         && (a.output.is_some()
             || a.stage_isc_image.is_some()
@@ -540,6 +600,7 @@ fn rehearsal(a: Args) -> Result<u8> {
         isc: a.isc,
         disk: a.disk,
         adt: a.adt,
+        layout_from: a.layout_from,
         ean: a.ean,
         target: a.target,
         current: a.current,
@@ -548,11 +609,13 @@ fn rehearsal(a: Args) -> Result<u8> {
         board_id: a.board_id,
         chip_id: a.chip_id,
         apticket: a.apticket,
+        signer_sha256,
         allow_same_version: a.allow_same_version,
         output: a.output,
         stage_isc_image: a.stage_isc_image,
         stage_ean_image: a.stage_ean_image,
         swap_ean: a.swap_ean,
+        selection: a.sysfw_selection,
     };
     stage::run_report(&args, a.json).map(Verdict::code)
 }
@@ -589,6 +652,11 @@ fn inspect_bundle(a: &Args, action: &str, path: &Path) -> Result<u8> {
         }
         Err(error) => return Err(error),
     };
+    if let Some(pin) = signer_pin(a)?
+        && plan.str_field("checked_signer_sha256") != Some(crate::hash::hex(&pin).as_str())
+    {
+        refuse!("bundle does not have a verified ticket matching --signer-sha256");
+    }
     if a.target
         .as_deref()
         .is_some_and(|v| plan.str_field("ipsw_version") != Some(v))
@@ -597,6 +665,25 @@ fn inspect_bundle(a: &Args, action: &str, path: &Path) -> Result<u8> {
             .is_some_and(|v| plan.str_field("ipsw_build") != Some(v))
     {
         refuse!("staging receipt does not match the requested release");
+    }
+    if let Some(report) = a.layout_from.as_deref() {
+        stage::layout::compare(&plan, report)?;
+        root.insert("layout_report_matched".into(), J::Bool(true));
+    }
+    if let Some(source) = a.ipsw.as_deref() {
+        let count = stage::bundle::against_ipsw(path, &plan, source, a.sysfw_selection)?;
+        root.insert("source_artifacts_verified".into(), J::Int(count as i64));
+        if a.inspect_archive {
+            let details =
+                stage::archive::inspect(source, &plan, a.offline, a.restore_ipsw.as_deref())?;
+            if !a.json {
+                println!("Update archive checks\n{}", details.to_pretty_string())
+            }
+            root.insert("archive_inspection".into(), details);
+        }
+        if !a.json {
+            println!("Reconstructed {count} firmware artifacts from the local archive");
+        }
     }
     root.insert("exit_code".into(), J::Int(0));
     let advice =
@@ -669,10 +756,75 @@ pub fn run(a: Args) -> Result<u8> {
     match action {
         "list" | "check" | "download" => return discovery(action, &a),
         "stage" => return rehearsal(a),
+        "prepare" => return prepare::run(&a),
         _ => (),
+    }
+    if let Some(path) = &a.restore_ipsw
+        && (!a.inspect_archive || path.contains("://") || a.ipsw.as_ref() == Some(path))
+    {
+        return Err(usage(
+            "--restore-ipsw requires --inspect-archive and two distinct local sources",
+        ));
+    }
+    if a.inspect_archive
+        && (a.bundle.is_none()
+            || a.ipsw.is_none()
+            || a.sysfw_selection != stage::Selection::Peripherals)
+    {
+        return Err(usage(
+            "--inspect-archive requires --bundle, a local --ipsw and --include-peripherals",
+        ));
+    }
+    if action == "verify" && a.layout_from.is_some() && (a.ipsw.is_none() || a.bundle.is_none()) {
+        return Err(usage(
+            "verify --layout-from needs --bundle and a local --ipsw",
+        ));
+    }
+    if a.inspect_recovery && !a.inspect_nor {
+        return Err(usage(
+            "--inspect-recovery requires --inspect-nor and the internal disk",
+        ));
+    }
+    if a.inspect_nor
+        && (a.bundle.is_some()
+            || a.isc.is_none()
+            || a.disk.is_none()
+            || a.adt.is_some()
+            || a.ean.is_some()
+            || a.fixture_root.is_some()
+            || (action == "upgrade" && a.mode != Some(Mode::DryRun)))
+    {
+        return Err(usage(
+            "--inspect-nor requires live --isc and --disk, and --dry-run for upgrade",
+        ));
+    }
+    if action == "verify" && a.bundle.is_some() {
+        if a.ipsw.as_ref().is_some_and(|p| p.contains("://"))
+            || (a.ipsw.is_none() && (a.sysfw_selection != stage::Selection::Core || a.offline))
+        {
+            return Err(usage(
+                "source verification needs --bundle and a local --ipsw",
+            ));
+        }
+    } else if action == "verify" && a.sysfw_selection == stage::Selection::Peripherals {
+        return Err(usage(
+            "verify --include-peripherals requires --bundle and a local --ipsw",
+        ));
+    } else if action == "verify"
+        && (a.ipsw.is_some() || a.sysfw_selection != stage::Selection::Core || a.offline)
+        && (!a.inspect_nor || a.ipsw.as_deref().is_none_or(|p| p.contains("://")))
+    {
+        return Err(usage(
+            "reference verification needs --inspect-nor and a local --ipsw",
+        ));
     }
     if let Some(path) = &a.bundle {
         return inspect_bundle(&a, action, path);
+    }
+    if a.signer_sha256.is_some() && !a.inspect_nor {
+        return Err(usage(
+            "--signer-sha256 requires --inspect-nor or --bundle for verify",
+        ));
     }
     if action == "recover" {
         return Err(usage(
@@ -695,6 +847,29 @@ pub fn run(a: Args) -> Result<u8> {
         None
     };
     if action == "upgrade" {
+        if a.apticket.is_some()
+            && (!a.inspect_nor
+                || a.mode != Some(Mode::DryRun)
+                || a.ipsw.is_none()
+                || a.sysfw_selection == stage::Selection::Core)
+        {
+            return Err(usage(
+                "upgrade --apticket requires --dry-run --inspect-nor --ipsw and --include-fud or --include-peripherals",
+            ));
+        }
+        if a.reference_ipsw
+            .as_ref()
+            .is_some_and(|path| path.contains("://") || !a.inspect_nor || a.ipsw.is_none())
+        {
+            return Err(usage(
+                "--reference-ipsw requires a local file, --inspect-nor, --dry-run and --ipsw",
+            ));
+        }
+        if a.sysfw_selection != stage::Selection::Core && a.ipsw.is_none() {
+            return Err(usage(
+                "extended firmware selection needs --dry-run and --ipsw for upgrade",
+            ));
+        }
         if a.ipsw.is_some() && a.mode != Some(Mode::DryRun) {
             return Err(usage("checking an upgrade candidate requires --dry-run"));
         }
@@ -708,7 +883,17 @@ pub fn run(a: Args) -> Result<u8> {
             return Err(usage("--build needs a valid build and a local --ipsw"));
         }
     }
+    let pin = signer_pin(&a)?;
     let (inputs, f) = facts(&a, false)?;
+    let nor = if a.inspect_nor {
+        if inputs != Inputs::Host {
+            refuse!("--inspect-nor cannot mix live firmware with offline inputs");
+        }
+        f.require_complete_inputs()?;
+        Some(sysfw::nor::inspect(&f, a.isc.as_deref().unwrap())?)
+    } else {
+        None
+    };
     let mut health = match inputs {
         Inputs::Snapshot(root) => sysfw_health::assess_offline_at(&f, wanted, root),
         _ => sysfw_health::assess(&f, wanted, inputs == Inputs::Host),
@@ -719,6 +904,36 @@ pub fn run(a: Args) -> Result<u8> {
         }
         health.expect_iboot(expected);
     }
+    let reference = match (a.ipsw.as_deref(), nor.as_ref(), wanted) {
+        (Some(path), Some(report), Some(request)) => Some(stage::verify_installed(
+            &f,
+            path,
+            request,
+            report,
+            a.sysfw_selection,
+        )?),
+        (_, Some(report), None) if a.reference_ipsw.is_some() => {
+            let Some(current) = f.sfr.as_ref() else {
+                refuse!("missing current SFR for the reference verification")
+            };
+            let scope = if a.sysfw_selection == stage::Selection::Core {
+                stage::Selection::Core
+            } else {
+                stage::Selection::Fud
+            };
+            Some(stage::verify_installed(
+                &f,
+                a.reference_ipsw.as_deref().unwrap(),
+                (&current.version, &current.build),
+                report,
+                scope,
+            )?)
+        }
+        _ => None,
+    };
+    if reference.is_some() {
+        health.confirm_reference();
+    }
     let verdict = if action == "verify" {
         f.require_complete_inputs()?;
         health.verdict()
@@ -728,6 +943,27 @@ pub fn run(a: Args) -> Result<u8> {
     let mut root = base(action);
     inventory(&mut root, &f, target, verdict);
     root.insert("health".into(), health.json());
+    if let Some(report) = &nor {
+        if let Some(pin) = pin {
+            report.require_signer(&pin)?;
+            root.insert("signer_pin_matched".into(), J::Bool(true));
+        }
+        root.insert("nor_inspection".into(), report.json());
+        if let Some(layout) = report.measured(&f)? {
+            root.insert("reported_layout".into(), layout);
+        }
+        if !a.json {
+            report.print();
+        }
+    }
+    if a.inspect_recovery {
+        let recovery =
+            sysfw::recovery::inspect(&f, a.isc.as_deref().unwrap(), a.disk.as_deref().unwrap())?;
+        if !a.json {
+            println!("  Stored recovery checks\n{}", recovery.to_pretty_string());
+        }
+        root.insert("recovery_inspection".into(), recovery);
+    }
     root.insert("os_stub".into(), os_handoff(&f)?);
     if !a.json {
         sysfw::print_status(&f, target);
@@ -735,8 +971,18 @@ pub fn run(a: Args) -> Result<u8> {
             println!("{}", health.human());
         }
     }
+    let mut blocked_plan = false;
     if action == "plan" {
         let plan = sysfw::make_plan(&f, verdict, a.route.as_deref(), a.ipsw.as_deref(), target)?;
+        if plan.route == sysfw::Route::LinuxNative {
+            blocked_plan = !plan.steps.is_empty();
+            root.insert("hardware_writes".into(), J::Bool(false));
+            root.insert("plan_target".into(), J::Str(plan.target.clone()));
+            root.insert(
+                "plan_target_verdict".into(),
+                J::Str(f.verdict(&plan.target).label().into()),
+            );
+        }
         root.insert("route".into(), J::Str(plan.route.name().into()));
         root.insert("evidence".into(), strings(&plan.evidence));
         root.insert("steps".into(), strings(&plan.steps));
@@ -746,12 +992,18 @@ pub fn run(a: Args) -> Result<u8> {
                 println!("  {line}");
             }
             if plan.steps.is_empty() {
-                println!("  Already meets {target}");
+                println!("  Already meets {}", plan.target);
             }
             for (index, line) in plan.steps.iter().enumerate() {
                 println!("  {}. {line}", index + 1);
             }
         }
+    }
+    if let Some(reference) = reference {
+        if !a.json {
+            println!("  Reference comparison\n{}", reference.to_pretty_string());
+        }
+        root.insert("reference".into(), reference);
     }
     if action == "verify" {
         root.insert("expected_iboot".into(), text(a.expected_iboot.as_deref()));
@@ -760,15 +1012,24 @@ pub fn run(a: Args) -> Result<u8> {
             println!("Device authorization, activation and recovery remain unverified.");
         }
     }
-    let code = if action == "upgrade" {
-        if let Some(path) = a.ipsw.as_deref() {
+    let code = if action == "upgrade" || blocked_plan {
+        if action == "upgrade"
+            && let Some(path) = a.ipsw.as_deref()
+        {
             if inputs == Inputs::Host && (f.sfr.is_none() || f.isc_identity.is_none()) {
                 refuse!(
                     "checking a candidate on this Mac requires --isc with its current SFR ticket"
                 );
             }
-            let candidate =
-                stage::preview_upgrade(&f, path, a.target.as_deref(), a.build.as_deref())?;
+            let candidate = stage::preview_upgrade(
+                &f,
+                path,
+                a.target.as_deref(),
+                a.build.as_deref(),
+                nor.as_ref(),
+                a.sysfw_selection,
+                a.apticket.as_deref(),
+            )?;
             if !a.json {
                 println!(
                     "Checked {} payload digests for {} ({}) on {}",
@@ -781,10 +1042,18 @@ pub fn run(a: Args) -> Result<u8> {
                     candidate.str_field("device_class").unwrap_or("?")
                 );
             }
+            if !a.json
+                && let Some(comparison) = candidate.get("storage_comparison")
+            {
+                println!(
+                    "  Installed layout comparison\n{}",
+                    comparison.to_pretty_string()
+                );
+            }
             root.insert("candidate".into(), candidate);
         }
         root.insert("hardware_writes".into(), J::Bool(false));
-        let mut gates: Vec<_> = stage::OPEN_LIVE_COMMIT_GATES
+        let mut gates: Vec<_> = stage::open_live_commit_gates(&f)
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -806,7 +1075,9 @@ pub fn run(a: Args) -> Result<u8> {
         ) {
             gates.push("System recovery container presence has not been confirmed".into());
         }
-        if f.ean_summary.is_some() && f.recorded_ifw().is_none() {
+        if f.ean_summary.is_none() {
+            gates.push("No checked EAN directory".into());
+        } else if f.recorded_ifw().is_none() {
             gates.push("No unique EAN IFW header matches SFR/current".into());
         }
         if !health.power_ok() {

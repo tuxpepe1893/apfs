@@ -179,11 +179,43 @@ commands:
       --sha256 <hex>           optional independent IPSW digest pin
       --offline                disable network. Discovery needs --catalog and
                                download also needs a complete, verified cache entry
+  sysfw prepare     verify and stage the latest J313 Software Update on Linux
+                    as an ordinary user. Requires bash, python3, jq, util-linux
+                    and sudo -n for read-only device checks. No live writes.
+      --reference-ota          check the installed release from Software Update
+      --reference-ipsw <file>  use a local installed-release archive instead
+      --include-ramdisk        also verify the ramdisk, kernels and OS metadata
+      --inspect-archive        also compare the full IPSW (over 25 GB)
+      --cache-dir <dir>        private update cache location
+      --output <new dir>       reports and verified staging bundle
+      --offline --catalog <xml> use a saved catalog and cached updates only
+      --apticket <file>        verify an independently obtained candidate ticket
   sysfw upgrade     report readiness only. Live installation is disabled (exit 6)
       --dry-run --ipsw <file>  check local payloads against this Mac's --isc
+      --reference-ipsw <file>  first verify this boot using the installed release
+      --apticket <file>        check a supplied candidate ticket against this Mac
+                               with --inspect-nor and --include-fud or --include-peripherals
+                               (requires --inspect-nor and a local candidate)
+      --include-fud            also check Update IM4Ps marked IsFUDFirmware
+                               (download, upgrade --dry-run, verify and stage)
+      --include-peripherals    include FUD plus Timer, TCON and SE package checks
+                               (download, upgrade --dry-run, verify --bundle and stage)
+      --inspect-nor            cross-check live SPI NOR, SFR and EAN read only
+                               (also available for status and verify)
+      --inspect-recovery       also verify stored recovery boot files on J313
+                               (requires --inspect-nor, reads full disk images)
       --target <v> --build <b> require this exact release for the candidate
   sysfw verify      check --target <version> --build <build> against SFR and boot
                     evidence, or recheck a rehearsal with --bundle <directory>
+      --ipsw <file>            with --bundle, rebuild artifacts from the local source
+                               using the same --include-* selection as stage
+      --layout-from <json>     compare a bundle to a J313 --inspect-nor report
+      --inspect-archive        check all Update entries in a full J313 IPSW
+      --restore-ipsw <file>    with --inspect-archive, check a J313 Software
+                               Update bundle against this additional full IPSW
+                               (with --bundle --ipsw --include-peripherals).
+                               Encrypted images need Apple's public key service.
+      --inspect-nor --ipsw <file>  compare matching release with the installed ticket
       --expected-iboot <text>  require the exact running iBoot1 version
   sysfw history     report current/fallback/proposed records or a saved --bundle
   sysfw recover     check an offline --bundle and report safe next steps, read only
@@ -194,13 +226,12 @@ commands:
                     EAN inventory) against a target macOS; reads only; exit 3
                     when below the target, 4 when unknown, 5 when iSCPreboot and
                     the running firmware disagree
-  sysfw plan        status, then the steps that would raise the system
-                    firmware by one route (dry run; there is no write path)
-      --target <version>       the stub macOS it must carry (default 27.2)
-      --route <route>          dfu-update (default, proven) | recovery-install |
-                               macos-update (proven) | installer-usb (full
-                               install only) | stub-finish (refused) |
-                               linux-native (refused)
+  sysfw plan        show the single-machine Linux checks and remaining
+                    blockers. Exit 6 if that route needs a live installation.
+      --target <version>       minimum system firmware version (default 27.2)
+      --route <route>          linux-native (default, checks only) | dfu-update |
+                               recovery-install | macos-update | installer-usb
+                               (full install only) | stub-finish (refused)
       --ipsw <file|https URL>  check the IPSW has an Update identity for this Mac
       --isc <path>             the iSCPreboot partition (strongly recommended)
       --disk <path>            the whole internal disk (or a GPT image), read
@@ -218,10 +249,14 @@ commands:
       --ean <file>             offline EAN (0x0d) image for A/B slot planning
       --target <version>       target macOS floor (default 27.2)
       --current <version>      additional downgrade check, never proof of boot
+      --layout-from <json>     use a J313 upgrade preview for sizing and order
+                               (local IPSW, --current, no fixture inputs)
       --device-class <class>   offline BuildManifest DeviceClass (when --isc absent)
       --board-id <hex>         offline BuildManifest ApBoardID (with --chip-id)
       --chip-id <hex>          offline BuildManifest ApChipID (with --board-id)
       --apticket <file>        pre-fetched personalized SFR IM4M (enables IMG4 stitching)
+      --signer-sha256 <hex>    verify the IM4M signature with a pinned signer
+                               certificate (DER SHA-256, Linux, also for verify)
       --allow-same-version     allow staging a same-version reapply
       --dry-run                verify inputs and print the staging plan (default)
       --output <dir>           publish a verified bundle in a new directory
@@ -406,6 +441,10 @@ struct Args {
     product: Option<String>,
     cache_dir: Option<PathBuf>,
     sha256: Option<String>,
+    signer_sha256: Option<String>,
+    reference_ipsw: Option<String>,
+    restore_ipsw: Option<String>,
+    layout_from: Option<PathBuf>,
     current: Option<String>,
     fixture_root: Option<PathBuf>,
     bundle: Option<PathBuf>,
@@ -420,6 +459,12 @@ struct Args {
     stage_isc_image: Option<PathBuf>,
     stage_ean_image: Option<PathBuf>,
     swap_ean: bool,
+    inspect_nor: bool,
+    inspect_recovery: bool,
+    inspect_archive: bool,
+    include_ramdisk: bool,
+    reference_ota: bool,
+    sysfw_selection: sysfw_stage::Selection,
     // upgrade-stub options
     upgrade_status: bool,
     upgrade_rollback: bool,
@@ -725,6 +770,13 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--defer"
                 | "--clear-defer"
                 | "--allow-same-version"
+                | "--include-fud"
+                | "--include-peripherals"
+                | "--inspect-nor"
+                | "--inspect-recovery"
+                | "--inspect-archive"
+                | "--reference-ota"
+                | "--include-ramdisk"
                 | "--swap-ean"
         ) {
             if inline.is_some() {
@@ -875,6 +927,47 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--include-fud" | "--include-peripherals" => {
+                    use sysfw_stage::Selection;
+                    if a.sysfw_selection != Selection::Core {
+                        return Err(usage("choose one extended firmware selection".into()));
+                    }
+                    a.sysfw_selection = if flag == "--include-fud" {
+                        Selection::Fud
+                    } else {
+                        Selection::Peripherals
+                    };
+                    continue;
+                }
+                "--reference-ota" | "--include-ramdisk" => {
+                    let slot = if flag == "--reference-ota" {
+                        &mut a.reference_ota
+                    } else {
+                        &mut a.include_ramdisk
+                    };
+                    if std::mem::replace(slot, true) {
+                        return Err(usage(format!("{flag} given twice")));
+                    }
+                    continue;
+                }
+                "--inspect-archive" => {
+                    if std::mem::replace(&mut a.inspect_archive, true) {
+                        return Err(usage("--inspect-archive given twice".into()));
+                    }
+                    continue;
+                }
+                "--inspect-recovery" => {
+                    if std::mem::replace(&mut a.inspect_recovery, true) {
+                        return Err(usage("--inspect-recovery given twice".into()));
+                    }
+                    continue;
+                }
+                "--inspect-nor" => {
+                    if std::mem::replace(&mut a.inspect_nor, true) {
+                        return Err(usage("--inspect-nor given twice".into()));
+                    }
+                    continue;
+                }
                 "--swap-ean" => {
                     if std::mem::replace(&mut a.swap_ean, true) {
                         return Err(usage("--swap-ean given twice".into()));
@@ -942,6 +1035,10 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--product" => a.product.replace(value).map(drop),
             "--cache-dir" => a.cache_dir.replace(value.into()).map(drop),
             "--sha256" => a.sha256.replace(value).map(drop),
+            "--signer-sha256" => a.signer_sha256.replace(value).map(drop),
+            "--reference-ipsw" => a.reference_ipsw.replace(value).map(drop),
+            "--restore-ipsw" => a.restore_ipsw.replace(value).map(drop),
+            "--layout-from" => a.layout_from.replace(value.into()).map(drop),
             "--current" => a.current.replace(value).map(drop),
             "--fixture-root" => a.fixture_root.replace(value.into()).map(drop),
             "--bundle" => a.bundle.replace(value.into()).map(drop),
@@ -2272,6 +2369,91 @@ mod tests {
 
         // Reject --firmware on unrelated commands.
         assert!(parse_args(&["inspect", "--device=/tmp/stub.img", "--firmware=27.2"]).is_err());
+    }
+
+    #[test]
+    fn sysfw_nor_requires_explicit_live_read_only_inputs() {
+        for action in ["upgrade", "status", "verify"] {
+            let a = parse_args(&["sysfw", action, "--inspect-recovery"]).unwrap();
+            assert!(sysfw_cli::run(a).is_err());
+            assert!(parse_args(&["sysfw", action, "--inspect-recovery", "--inspect-recovery"]).is_err());
+            let a = parse_args(&["sysfw", action, "--inspect-nor"]).unwrap();
+            assert!(sysfw_cli::run(a).is_err());
+            assert!(parse_args(&["sysfw", action, "--inspect-nor", "--inspect-nor"]).is_err());
+        }
+        for action in ["stage", "check", "recover", "download", "plan"] {
+            assert!(parse_args(&["sysfw", action, "--inspect-nor"]).is_err());
+        }
+        for flag in [
+            "--commit",
+            "--fixture-root=/fixture",
+            "--adt=/example",
+            "--ean=/example",
+        ] {
+            let a = parse_args(&[
+                "sysfw",
+                "upgrade",
+                "--inspect-nor",
+                "--dry-run",
+                "--isc=/isc",
+                "--disk=/disk",
+                flag,
+            ])
+            .unwrap();
+            assert!(sysfw_cli::run(a).is_err());
+        }
+        let a = parse_args(&[
+            "sysfw",
+            "upgrade",
+            "--inspect-nor",
+            "--isc=/isc",
+            "--disk=/disk",
+        ])
+        .unwrap();
+        assert!(sysfw_cli::run(a).is_err());
+    }
+
+    #[test]
+    fn sysfw_prepare_accepts_only_the_preparation_options() {
+        let a = parse_args(&[
+            "sysfw", "prepare", "--reference-ota", "--include-ramdisk",
+            "--cache-dir", "cache with spaces", "--output", "folder", "--json",
+        ]).unwrap();
+        assert!(a.reference_ota && a.include_ramdisk && a.json);
+        assert_eq!(a.cache_dir.as_deref(), Some(std::path::Path::new("cache with spaces")));
+        for flag in ["--reference-ota", "--include-ramdisk"] {
+            assert!(parse_args(&["sysfw", "prepare", flag, flag]).is_err());
+            for action in ["check", "stage", "verify", "upgrade", "download"] {
+                assert!(parse_args(&["sysfw", action, flag]).is_err());
+            }
+        }
+        for args in [
+            vec!["sysfw", "prepare", "--commit"],
+            vec!["sysfw", "prepare", "--poweroff"],
+            vec!["sysfw", "prepare", "--cli", "other"],
+            vec!["sysfw", "prepare", "--device", "x"],
+            vec!["sysfw", "prepare", "--tss-url", "https://example.invalid/"],
+        ] {
+            if let Ok(a) = parse_args(&args) {
+                assert!(matches!(sysfw_cli::run(a), Err(Error::Usage(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn sysfw_restore_comparison_needs_local_separate_archives() {
+        for action in ["stage", "download", "upgrade", "status"] {
+            assert!(parse_args(&["sysfw", action, "--restore-ipsw", "x"]).is_err());
+        }
+        for args in [
+            vec!["sysfw", "verify", "--restore-ipsw", "file"],
+            vec!["sysfw", "verify", "--ipsw", "file", "--restore-ipsw", "file",
+                 "--inspect-archive", "--include-peripherals", "--bundle", "bundle"],
+            vec!["sysfw", "verify", "--ipsw", "file", "--restore-ipsw", "https://example.invalid/",
+                 "--inspect-archive", "--include-peripherals", "--bundle", "bundle"],
+        ] {
+            assert!(matches!(sysfw_cli::run(parse_args(&args).unwrap()), Err(Error::Usage(_))));
+        }
     }
 
     #[test]

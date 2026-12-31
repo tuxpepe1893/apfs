@@ -5,8 +5,11 @@
 //! Everything the stub's trust chain is checked by is here: a manifest names
 //! each object by its four-character tag and binds it with a SHA-384 `DGST` of
 //! the whole IM4P, and a LocalPolicy is a manifest whose `MANP` properties
-//! (`nsih`, `coih`, …) name the boot objects it allows. Only parsing; nothing
-//! here checks a signature.
+//! (`nsih`, `coih`, …) name the boot objects it allows. Signature checking is a separate explicit
+//! operation. A successful parse does not establish trust.
+
+pub(crate) mod sefw;
+pub(crate) mod signature;
 
 use std::collections::BTreeMap;
 
@@ -290,6 +293,44 @@ pub struct Img4<'a> {
 }
 
 impl<'a> Img4<'a> {
+    /// Consume one DER-delimited IMG4 from a concatenated firmware stream.
+    /// The NOR copy includes an explicit restore record. Validate only
+    /// its shape, never export or re-use the value for another build.
+    pub fn split_firmware(input: &'a [u8], nor: bool) -> Result<(Self, &'a [u8]), Error> {
+        let (item, rest) = next(input)?;
+        let fields = tagged_sequence(item.raw, b"IMG4")?;
+        if nor {
+            let [_, _, _, restore] = fields.as_slice() else {
+                return Err(malformed("NOR IMG4 requires one restore record"));
+            };
+            if restore.class != CONTEXT || !restore.constructed || restore.tag != 1 {
+                return Err(malformed("invalid IM4R wrapper"));
+            }
+            let parts = tagged_sequence(restore.value, b"IM4R")?;
+            let [_, set] = parts.as_slice() else {
+                return Err(malformed("invalid IM4R fields"));
+            };
+            if set.class != UNIVERSAL || !set.constructed || set.tag != SET {
+                return Err(malformed("invalid IM4R set"));
+            }
+            let entry = whole(set.value)?;
+            let (name, value) = private_entry(&entry)?;
+            let value = value?;
+            if entry.tag != u64::from(u32::from_be_bytes(*b"BNCN"))
+                || name != "BNCN"
+                || value.class != UNIVERSAL
+                || value.constructed
+                || value.tag != OCTET_STRING
+                || value.value.len() != 8
+            {
+                return Err(malformed("unsupported IM4R property"));
+            }
+        } else if fields.len() != 3 {
+            return Err(malformed("unexpected EAN IMG4 fields"));
+        }
+        Ok((Self::parse(item.raw)?, rest))
+    }
+
     pub fn parse(input: &'a [u8]) -> Result<Self, Error> {
         let items = tagged_sequence(input, b"IMG4")?;
         let [_, im4p, manifest, ..] = items.as_slice() else {
@@ -541,6 +582,19 @@ pub(crate) mod tests {
         ])
     }
 
+    pub fn nor_img4(im4p: &[u8], im4m: &[u8], property_bytes: &[u8]) -> Vec<u8> {
+        let restore = seq(&[
+            ia5s(b"IM4R"),
+            set(&[property(b"BNCN", octets(property_bytes))]),
+        ]);
+        seq(&[
+            ia5s(b"IMG4"),
+            im4p.to_vec(),
+            tlv(&[0xa0], im4m),
+            tlv(&[0xa1], &restore),
+        ])
+    }
+
     pub fn img4(im4p: &[u8], im4m: &[u8]) -> Vec<u8> {
         seq(&[ia5s(b"IMG4"), im4p.to_vec(), tlv(&[0xa0], im4m)])
     }
@@ -566,6 +620,41 @@ pub(crate) mod tests {
 
     pub fn octets(b: &[u8]) -> Vec<u8> {
         tlv(&[0x04], b)
+    }
+
+    #[test]
+    fn requires_a_single_signer_and_checks_its_pin_before_use() {
+        let fake = seq(&[int(1)]);
+        let pack = |certs:&[Vec<u8>]| seq(&[
+            ia5s(b"IM4M"), int(0), set(&[int(1)]), octets(&[0;512]), seq(certs),
+        ]);
+        let one = pack(std::slice::from_ref(&fake));
+        assert!(signature::check(&pack(&[]),None).is_err());
+        assert!(signature::check(&pack(&[fake.clone(),fake.clone()]),None).is_err());
+        assert!(matches!(signature::check(&one,Some(&[0;32])),Err(Error::Refused(msg)) if msg.contains("--signer-sha256")));
+        assert!(signature::check(&one,Some(&crate::hash::sha256(&fake))).is_err());
+    }
+
+    #[test]
+    fn se_update_binds_both_distinct_encoded_headers_and_rejects_truncation() {
+        use crate::hash::sha256;
+        let header = |n| seq(&[ia5s(b"UPLD"), seq(&[int(n)])]);
+        let record = |n| seq(&[
+            int(0), octets(&[7;32]), ia5s(b"release"), header(n),
+            seq(&[seq(&[int(1)])]),
+        ]);
+        let packet = |a,b| seq(&[int(1),seq(&[record(a),record(b)])]);
+        let raw = packet(2,1);
+        let (production,development) = (sha256(&header(1)),sha256(&header(2)));
+        let check = |b:&[u8]| sefw::check(b,&production,&development);
+        assert_eq!(check(&raw).unwrap(),[1,1]);
+        assert!(check(&packet(2,2)).is_err());
+        assert!(check(&packet(1,3)).is_err());
+        assert!(sefw::check(&raw,&production,&production).is_err());
+        for i in 0..raw.len() {
+            assert!(check(&raw[..i]).is_err());
+        }
+        assert!(check(&[raw.as_slice(),b"extra"].concat()).is_err());
     }
 
     #[test]

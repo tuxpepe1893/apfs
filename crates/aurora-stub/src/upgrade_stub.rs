@@ -1811,8 +1811,12 @@ fn matching_archive(st: &UpgradeState, active: &Path) -> Result<Option<PathBuf>>
         let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else {
             continue;
         };
-        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit())
-            || !entry.file_type()?.is_file() || &hex(&sha256(&fs::read(entry.path())?)) != expected
+        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let valid = suffix.split_once('.').map_or_else(
+            || numeric(suffix),
+            |(stamp, index)| numeric(stamp) && numeric(index) && !index.starts_with('0'),
+        );
+        if !valid || !entry.file_type()?.is_file() || &hex(&sha256(&fs::read(entry.path())?)) != expected
         {
             continue;
         }
@@ -7536,7 +7540,7 @@ mod tests {
         assert!(run_finalize(&fin_args).is_err());
         check_unchanged();
         let older = journal.with_extension("journal.done-1");
-        let newer = journal.with_extension("journal.done-9999999999");
+        let newer = journal.with_extension("journal.done-9999999999.1");
         fs::write(&older, &other).unwrap();
         fs::write(&newer, &original).unwrap();
         run_verify(&verify_args).unwrap();

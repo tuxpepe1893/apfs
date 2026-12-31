@@ -284,7 +284,7 @@ fn identity_hex_u64(identity: &Value, key: &str) -> Result<u64> {
     parse_u64(s, key)
 }
 
-fn apply_restore_request_rules(
+pub(crate) fn apply_restore_request_rules(
     tss_entry: &mut Vec<(String, Value)>,
     rules: &[Value],
     prod: bool,
@@ -766,7 +766,7 @@ pub fn personalize_ticket(
     Ok(ticket)
 }
 
-fn clean_boot_rel_path(raw: &str) -> Result<String> {
+pub(crate) fn clean_boot_rel_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_start_matches("./");
     if trimmed.is_empty()
         || trimmed.starts_with('/')

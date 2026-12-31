@@ -1,0 +1,1 @@
+../../crates/aurora-stub/tools/sysfw_ota.py
