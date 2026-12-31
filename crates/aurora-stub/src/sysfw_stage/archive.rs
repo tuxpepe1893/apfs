@@ -194,6 +194,7 @@ pub(super) fn check_ota(
         }
         result.insert(tag, (key.clone(), digest));
     }
+    super::ota::restore::check(zip, entries, &mut result, ticket)?;
     Ok(result)
 }
 

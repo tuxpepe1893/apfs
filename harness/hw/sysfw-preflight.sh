@@ -6,7 +6,7 @@ set -euo pipefail
 umask 077
 usage() {
     echo "Run as an ordinary user with one of these forms" >&2
-    echo "  $0 --latest [--ota | --inspect-archive] [--reference-ota] [--apticket FILE] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
+    echo "  $0 --latest [--ota | --inspect-archive] [--reference-ota] [--include-ramdisk] [--apticket FILE] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
     echo "  $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY [INSTALLED_IPSW]" >&2
     exit 2
 }
@@ -14,6 +14,7 @@ usage() {
 latest=false
 ota=false
 reference_ota=false
+include_ramdisk=false
 archive=(--offline)
 catalog=()
 ticket=()
@@ -28,12 +29,13 @@ if [[ ${1:-} == --latest ]]; then
     declare -A seen=()
     while (( $# )); do
         case $1 in
-            --inspect-archive|--ota|--reference-ota)
+            --inspect-archive|--ota|--reference-ota|--include-ramdisk)
                 [[ ! ${seen[$1]+set} ]] || usage
                 seen[$1]=1
                 case $1 in
                     --inspect-archive) archive=("$1") ;;
                     --ota) ota=true ;;
+                    --include-ramdisk) include_ramdisk=true ;;
                     --reference-ota) reference_ota=true ;;
                 esac
                 shift
@@ -58,6 +60,7 @@ if [[ ${1:-} == --latest ]]; then
         seen[$1]=1
         shift 2
     done
+    if $include_ramdisk && ! $ota && ! $reference_ota; then usage; fi
     if $reference_ota && [[ -n $reference ]]; then usage; fi
     if $ota && [[ ${archive[0]} == --inspect-archive ]]; then usage; fi
     # A saved catalog forbids any public archive key-service requests.
@@ -142,6 +145,7 @@ if $ota || $reference_ota; then
            .device_class=="j313ap"' "$out/before.json" >/dev/null
     getter=("$(dirname "$(realpath -e -- "$0")")/sysfw_ota.py" --cache-dir "$cache" --cli "$cli")
     if (( ${#catalog[@]} )); then getter+=(--offline); fi
+    if $include_ramdisk; then getter+=(--include-ramdisk); fi
 fi
 if $reference_ota; then
     installed_build=$(jq -er '.sfr_current.build' "$out/before.json")

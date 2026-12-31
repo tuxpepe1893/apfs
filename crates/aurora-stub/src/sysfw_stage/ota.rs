@@ -4,15 +4,15 @@
 //! builder deliberately omits. Only validate the public component inputs
 //! here. There is no request, device identifier, or nonce generation.
 
+pub(super) mod restore;
 use super::{
     JsonValue as J, PlistValue as P, Result, VerifiedComponent, archive, refuse, unique_dict,
 };
 use crate::{Error, hash, image4, tss};
 use std::collections::{BTreeMap, BTreeSet};
 
-// The five objects in the 26B131 and 26C91 SFR identities for which the
-// boot-only subset supplies a digest but no member. These mappings were
-// checked against a 26B131 ticket on the same board.
+// These mappings were checked against a 26B131 ticket on the same board.
+// The optional ramdisk subset also contains all except the OS image.
 const METADATA: [(&str, &str); 5] = [
     ("KernelCache", "krnl"),
     ("Ap,SystemVolumeCanonicalMetadata", "msys"),
@@ -86,6 +86,20 @@ fn check_rules(info: &P) -> Result<()> {
     Ok(())
 }
 
+fn metadata_coverage<T, U>(metadata: &BTreeMap<String, T>, extra: &BTreeMap<String, U>) -> bool {
+    // Either the whole restore set is present or none of it is.
+    let extended = extra.contains_key("rdsk");
+    let needed = METADATA
+        .iter()
+        .filter(|(_, t)| !extended || *t == "rosi")
+        .count();
+    metadata.len() == needed
+        && METADATA.iter().all(|(_, t)| {
+            let from_archive = extended && *t != "rosi";
+            extra.contains_key(*t) == from_archive && metadata.contains_key(*t) != from_archive
+        })
+}
+
 /// Account for every source entry. Payload digests are already stored in
 /// components and additional_ota_objects, so record only the remainder.
 pub(super) fn requirements(
@@ -151,7 +165,7 @@ pub(super) fn requirements(
         }
     }
     if !keys.is_empty()
-        || metadata.len() != METADATA.len()
+        || !metadata_coverage(&metadata, extra)
         || missing != BTreeSet::from(FILELESS)
         || separate.len() != SEPARATE.len()
     {
@@ -216,7 +230,7 @@ pub(crate) fn check(plan: &J, signed: &image4::Manifest) -> Result<()> {
         refuse!("missing J313 OTA manifest digests");
     };
     let expected = J::Array(FILELESS.iter().map(|s| J::Str((*s).into())).collect());
-    if req.get("without_payload") != Some(&expected) || metadata.len() != METADATA.len() {
+    if req.get("without_payload") != Some(&expected) || !metadata_coverage(metadata, extra) {
         refuse!("incomplete J313 OTA requirements");
     }
     let mut seen = BTreeSet::new();
@@ -235,8 +249,8 @@ pub(crate) fn check(plan: &J, signed: &image4::Manifest) -> Result<()> {
     for (tag, item) in extra {
         require(tag, item.str_field("sha384"))?;
     }
-    for (_, tag) in METADATA {
-        require(tag, metadata.get(tag).and_then(J::as_str))?;
+    for (tag, digest) in metadata {
+        require(tag, digest.as_str())?;
     }
     for tag in FILELESS {
         require(tag, None)?;
@@ -369,6 +383,21 @@ mod tests {
             .objects
             .insert("more".into(), signed.objects["illb"].clone());
         assert!(check(&plan, &signed).is_err());
+    }
+
+    #[test]
+    fn extra_recovery_objects_replace_only_their_own_metadata() {
+        let mut metadata = BTreeMap::from(METADATA.map(|(_, tag)| (tag.to_owned(), ())));
+        let mut extra = BTreeMap::new();
+        assert!(metadata_coverage(&metadata, &extra));
+        for tag in ["krnl", "rkrn", "msys", "rdsk"] {
+            extra.insert(tag.to_owned(), ());
+            assert!(!metadata_coverage(&metadata, &extra));
+            metadata.remove(tag);
+            assert_eq!(metadata_coverage(&metadata, &extra), tag == "rdsk");
+        }
+        extra.insert("rosi".to_owned(), ());
+        assert!(!metadata_coverage(&metadata, &extra));
     }
 
     #[test]

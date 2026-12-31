@@ -226,13 +226,50 @@ class BootArchive(unittest.TestCase):
                                 for k in ("foo", "FOO")})
 
 
+    def test_restore_layout_is_exact_and_literal(self):
+        ramdisk = "usr/standalone/update/ramdisk/arm64eSURamDisk.dmg"
+        kernel = "kernelcache.release.mac13g"
+        tree = "Firmware/141-123-1.dmg.aea.mtree"
+        names = {"KernelCache": kernel, "RestoreKernelCache": kernel,
+                 "RestoreRamDisk": "../" + ramdisk, "Ap,SystemVolumeCanonicalMetadata": tree}
+        entries = {key: {"Info": {"Path": path}} for key, path in names.items()}
+        self.assertEqual([n for n, _ in ota.restore_files(entries)],
+                         [ota.PREFIX + kernel, ota.PREFIX + tree, "AssetData/" + ramdisk])
+        for key, path in names.items():
+            bad = copy.deepcopy(entries)
+            bad[key]["Info"]["Path"] = "../" + path
+            with self.assertRaisesRegex(ValueError, "restore layout"):
+                ota.restore_files(bad)
+        plan = {"additional_ota_objects": dict.fromkeys(["rdsk", "krnl", "rkrn", "msys"])}
+        ota.validate_scope(plan, True)
+        with self.assertRaises(ValueError):
+            ota.validate_scope(plan, False)
+        del plan["additional_ota_objects"]["rdsk"]
+        for scope in [True, False]:
+            with self.assertRaises(ValueError):
+                ota.validate_scope(plan, scope)
+
+    def test_large_member_copied_in_bounded_reads(self):
+        data = bytes(2 * ota.MIB + 1)
+        source = io.BytesIO()
+        with zipfile.ZipFile(source, "w") as z:
+            z.writestr("restore", data, compress_type=zipfile.ZIP_DEFLATED)
+        with zipfile.ZipFile(source) as z, zipfile.ZipFile(self.out, "x") as target:
+            with self.assertRaisesRegex(ValueError, "unsupported member"):
+                ota.copy_restore_file(z, target, "restore", len(data) - 1)
+            ota.copy_restore_file(z, target, "restore", len(data))
+        with zipfile.ZipFile(self.out) as z:
+            self.assertEqual(z.getinfo("restore").compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(z.read("restore"), data)
+
+
 class Cache(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.args = SimpleNamespace(cache_dir=self.root, cli=Path(__file__),
-                                    offline=False, version="27.3.1", build="26C91")
+                                    offline=False, version="27.3.1", build="26C91", include_ramdisk=False)
         self.plan = dict(components=[dict(manifest_digest_ok=True)], peripheral_checks=[],
                          additional_ota_objects={"rtsc": {}},
                          ota_ticket_requirements=dict(object_count=2, production_mode=True,
@@ -241,7 +278,7 @@ class Cache(unittest.TestCase):
         self.dest = self.root / "ota/j313ap-27.3.1-26C91"
 
     @staticmethod
-    def download(path, version, build):
+    def download(path, version, build, include_ramdisk):
         path.write_bytes(b"firmware")
         return {"members": 1}
 

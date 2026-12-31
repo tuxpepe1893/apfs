@@ -430,13 +430,18 @@ def choose_package(net, version, build):
     raise ValueError(f"no J313 software update for {version} ({build}) in Apple's catalog")
 
 
-def read_member(z, name, limit):
+def regular_member(z, name, limit):
     info = z.getinfo(name)
     require(not info.flag_bits & 1 and not info.is_dir()
             and stat.S_IFMT(info.external_attr >> 16) in (0, stat.S_IFREG)
             and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
             and 0 < info.file_size <= limit and 0 < info.compress_size <= limit + MIB,
             f"unsupported member {name}")
+    return info
+
+
+def read_member(z, name, limit):
+    info = regular_member(z, name, limit)
     data = z.read(info)
     require(len(data) == info.file_size, "short update member")
     return data
@@ -461,7 +466,35 @@ def firmware_paths(entries):
     return paths
 
 
-def write_boot_archive(source, out, expected, version, build):
+def restore_files(entries):
+    # Only one fixed, explicitly named sibling of boot is allowed. Never
+    # interpret the manifest's relative paths as host filesystem paths.
+    ramdisk = "usr/standalone/update/ramdisk/arm64eSURamDisk.dmg"
+    kernel = "kernelcache.release.mac13g"
+    tree = entries["Ap,SystemVolumeCanonicalMetadata"]["Info"]["Path"]
+    require(entries["RestoreRamDisk"]["Info"]["Path"] == "../" + ramdisk
+            and entries["KernelCache"]["Info"]["Path"] == kernel
+            and entries["RestoreKernelCache"]["Info"]["Path"] == kernel
+            and re.fullmatch(r"Firmware/[0-9-]{1,64}\.dmg\.aea\.mtree", tree),
+            "unsupported OTA restore layout")
+    return [(PREFIX + kernel, 64 * MIB), (PREFIX + tree, 128 * MIB),
+            ("AssetData/" + ramdisk, 512 * MIB)]
+
+
+def copy_restore_file(source, target, name, limit):
+    info = regular_member(source, name, limit)
+    # A real ramdisk exceeds 350 MiB. Stream both inputs and outputs and
+    # store these three members uncompressed for bounded ZIP range checks.
+    with source.open(info) as reader, target.open(zipfile.ZipInfo(name), "w") as writer:
+        count = 0
+        while data := reader.read(MIB):
+            count += len(data)
+            require(count <= info.file_size, "oversized restore member")
+            require(writer.write(data) == len(data), "short restore write")
+        require(count == info.file_size, "short restore member")
+
+
+def write_boot_archive(source, out, expected, version, build, include_ramdisk=False):
     with zipfile.ZipFile(source) as z, zipfile.ZipFile(
             out, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as target:
         names = z.namelist()
@@ -485,15 +518,20 @@ def write_boot_archive(source, out, expected, version, build):
             # executable permissions or symlinks are extracted to disk.
             target.writestr(zipfile.ZipInfo(full), data, compress_type=zipfile.ZIP_DEFLATED,
                             compresslevel=1)
-        return len(names), hashlib.sha256(raw).hexdigest()
+        count = len(names)
+        if include_ramdisk:
+            for name, limit in restore_files(actual[SFR]["Manifest"]):
+                copy_restore_file(z, target, name, limit)
+                count += 1
+        return count, hashlib.sha256(raw).hexdigest()
 
 
-def download(path, version, build):
+def download(path, version, build, include_ramdisk=False):
     with contextlib.closing(Network()) as net, tempfile.TemporaryFile(dir=path.parent) as scratch:
         product, entry, name, expected = choose_package(net, version, build)
         pkg = CheckedPackage(net, entry, scratch)
         file = ZipSource(*ota_file(hfs_partition(pkg), name))
-        count, manifest = write_boot_archive(file, path, expected, version, build)
+        count, manifest = write_boot_archive(file, path, expected, version, build, include_ramdisk)
         return dict(apple_product_id=product, installer_bytes=pkg.size, network_bytes=net.received,
                     verified_chunks=len(pkg.stored), chunk_table_sha256=pkg.table_hash,
                     boot_manifest_sha256=manifest, members=count)
@@ -506,7 +544,7 @@ def regular(path, limit):
 
 
 def fingerprint(path):
-    regular(path, 300 * MIB)
+    regular(path, 1024 * MIB)
     digest = hashlib.sha256()
     with path.open("rb") as f:
         while data := f.read(MIB):
@@ -537,13 +575,20 @@ def validate(cli, path, version, build):
     return plan
 
 
+def validate_scope(plan, include_ramdisk):
+    checked = {"krnl", "rkrn", "rdsk", "msys"} & plan["additional_ota_objects"].keys()
+    require(checked == ({"krnl", "rkrn", "rdsk", "msys"} if include_ramdisk else set()),
+            "wrong OTA restore coverage")
+
+
 def cache_entry(args):
     root = args.cache_dir.resolve() / "ota"
     require(re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,3}", args.version)
             and re.fullmatch(r"[0-9]{1,3}[A-Z][0-9A-Za-z]{1,16}", args.build),
             "invalid requested firmware release")
     cli = args.cli.resolve(strict=True)
-    dest = root / f"j313ap-{args.version}-{args.build}"
+    suffix = "-ramdisk" if args.include_ramdisk else ""
+    dest = root / f"j313ap-{args.version}-{args.build}{suffix}"
     if not args.offline:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
     st = root.lstat()
@@ -565,14 +610,16 @@ def cache_entry(args):
             require(info["version"] == args.version and info["build"] == args.build
                     and info["sha256"] == fingerprint(path), "cached OTA release or hash differs")
             plan = validate(cli, path, args.version, args.build)
+            validate_scope(plan, args.include_ramdisk)
         else:
             require(not args.offline, "no verified local OTA cache for this release")
             tmp = Path(tempfile.mkdtemp(prefix=".incoming-", dir=root))
             try:
                 path = tmp / "firmware.zip"
-                info = download(path, args.version, args.build)
+                info = download(path, args.version, args.build, args.include_ramdisk)
                 info.update(version=args.version, build=args.build, sha256=fingerprint(path))
                 plan = validate(cli, path, args.version, args.build)
+                validate_scope(plan, args.include_ramdisk)
                 (tmp / "source.json").write_text(json.dumps(info, sort_keys=True) + "\n")
                 os.rename(tmp, dest)
             finally:
@@ -581,7 +628,8 @@ def cache_entry(args):
     return dict(action="download", source="apple-ota-boot", product=PRODUCT,
                 path=str(dest / "firmware.zip"), sha256=info["sha256"], cache_hit=hit,
                 release=dict(version=args.version, build=args.build), provenance=info,
-                manifest_checked=True, required_ticket_objects=plan["ota_ticket_requirements"]["object_count"],
+                manifest_checked=True, ramdisk_checked=args.include_ramdisk,
+                required_ticket_objects=plan["ota_ticket_requirements"]["object_count"],
                 payload_digests_checked=len(plan["components"]) + len(plan["additional_ota_objects"]),
                 peripheral_checks=plan["peripheral_checks"], hardware_writes=False,
                 installation_authorized=False, live_commit_ready=False, exit_code=0)
@@ -595,6 +643,8 @@ def main():
     parser.add_argument("--cli", type=Path, default=Path(__file__).resolve().parents[2]
                         / "target/release/aurora-stub")
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--include-ramdisk", action="store_true",
+                        help="also verify the update ramdisk, kernel and system volume metadata")
     args = parser.parse_args()
     os.umask(0o077)
     try:

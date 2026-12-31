@@ -92,9 +92,20 @@ On one J313AP the two confirmed releases had these transfer costs.
 | 27.2.1 (26B131) | 43 | 463,602,083 | 49 MiB |
 | 27.3.1 (26C91) | 44 | 468,366,848 | 50 MiB |
 
+Use `--include-ramdisk` with either or both OTA options to also fetch the
+Apple update ramdisk, the kernel cache and system-volume metadata. The
+kernel cache has two separately checked signed types (`krnl` and `rkrn`).
+The reader streams the larger `rdsk` and `msys` Image4 objects, checks the
+exact outer lengths, type and digest, and never boots the ramdisk. These
+three files add four payload checks without changing the 37 staged files.
+These extended downloads used 85 verified chunks per release. For 26B131
+and 26C91 respectively, the total transfers were 904,004,003 and
+898,283,008 bytes, with cached ZIPs of about 510 and 515 MiB.
+
 Budget temporary disk space for the verified chunks during download.
 The helper runs an offline `sysfw stage --dry-run` before publishing
 `ota/j313ap-VERSION-BUILD/{firmware.zip,source.json}` in the cache.
+The extended path appends `-ramdisk` to the release directory name.
 Each reuse checks the local hash and revalidates the archive. A local
 receipt is only meaningful in a trusted cache. For an offline repeat, give
 `--offline-catalog FILE` the saved Apple **restore** catalog used to
@@ -226,13 +237,15 @@ installed ticket had 58 objects. The source affected the comparison.
 | --- | ---: | ---: | ---: | ---: |
 | Restore IPSW | 32 | 20 | 4 | 2 |
 | Mac Software Update | 49 | 5 | 4 | 0 |
+| Mac Software Update with `--include-ramdisk` | 53 | 1 | 4 | 0 |
 
 The two differing restore tags (`rdsk`, `rtsc`) agree with Software Update.
 Its reference verified 32 selected payloads and 17 additional objects by
 digest against the installed ticket. Only the manifest digests were matched
 for `krnl`, `msys`, `rdsk`, `rkrn` and `rosi`. The four entries `ftap`,
 `ftsp`, `rfta` and `rfts` lack a file and digest in that manifest.
-A release match never certifies the complete archive or the restore path.
+With `--include-ramdisk` the only manifest-only match is the OS image
+(`rosi`). A release match never certifies the complete archive or the restore path.
 
 For the J313 Software Update profile, `ota_ticket_requirements` records
 the full set of required objects across staged components, additional
