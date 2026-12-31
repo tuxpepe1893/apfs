@@ -17,17 +17,35 @@ On a J313AP running Linux, the [hardware preflight](../harness/hw/sysfw-prefligh
 checks the installed firmware, downloads a specific UniversalMac IPSW, compares
 the Update identity against the installed payloads, stages unpersonalized
 files and verifies their receipts. It uses no second computer or macOS.
-**It stops before authorization, physical writes or activation.** The expected
-final exit code is 6. Inspect the output directory even on failure.
-
-Identify the iBoot System Container and whole internal disk with
-`lsblk -o NAME,SIZE,PARTLABEL`. Run as an ordinary user with Bash, jq,
-util-linux, curl, OpenSSL and noninteractive sudo for the read-only
-hardware checks. Use a trusted build. Choose a private cache and a new output
-directory on a filesystem with space for the full image.
+**It stops before authorization, physical writes or activation.** Run as an
+ordinary user with Bash, jq, util-linux, curl, OpenSSL and noninteractive
+sudo for the read-only hardware checks. Use a trusted build. The first run
+may download a complete UniversalMac restore image of over 25 GB.
 
 ```sh
 cargo build --locked --release -p aurora-stub
+harness/hw/sysfw-preflight.sh --latest
+```
+
+`--latest` requires one Apple iBoot System Container by GPT type and checks
+that its parent is an internal Apple NVMe disk. It selects the newest
+unambiguous matching release in Apple's catalog. The default cache is
+`$XDG_CACHE_HOME/aurora-stub/ipsw` (under `~/.cache` if unset). The reports
+go into a new private directory in the working directory. Override these
+with `--cache-dir` and `--output`. Use `--cli FILE` for another trusted
+binary, `--reference-ipsw FILE` for an exact installed-release comparison
+and `--offline-catalog FILE` for a saved catalog and complete cache.
+
+With a newer release the expected exit code after rehearsal is 6. If
+SFR/current already records the listed version **and build**, `--latest`
+exits 0 without attempting an update. If a reference was supplied it is
+verified in this case too. A different build at the same version or an
+older catalog returns 4. Inspect the output directory even on failure.
+
+To choose a release explicitly, identify the iBoot System Container and
+internal disk with `lsblk -o NAME,SIZE,PARTTYPE,PARTLABEL`, then run
+
+```sh
 harness/hw/sysfw-preflight.sh target/release/aurora-stub "$ISC" "$DISK" \
     27.3.1 26C91 "$HOME/.cache/aurora-stub/ipsw" ./j313-preflight
 ```

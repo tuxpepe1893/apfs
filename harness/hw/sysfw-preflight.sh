@@ -4,31 +4,90 @@
 # after a complete rehearsal so callers cannot count this as installation.
 set -euo pipefail
 umask 077
-if [[ ( $# != 7 && $# != 8 ) || $EUID == 0 ]]; then
-    echo "Run as an ordinary user: $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY [INSTALLED_IPSW]" >&2
+usage() {
+    echo "Run as an ordinary user with one of these forms" >&2
+    echo "  $0 --latest [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
+    echo "  $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY [INSTALLED_IPSW]" >&2
     exit 2
+}
+(( EUID != 0 )) || usage
+latest=false
+catalog=()
+reference=
+target=()
+if [[ ${1:-} == --latest ]]; then
+    shift
+    latest=true
+    cli=$(dirname "$(realpath -e -- "$0")")/../../target/release/aurora-stub
+    cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/aurora-stub/ipsw
+    out=$PWD/sysfw-preflight-$(date -u +%Y%m%dT%H%M%SZ)-$$
+    declare -A seen=()
+    while (( $# )); do
+        (( $# >= 2 )) || usage
+        [[ -n $1 && -n $2 ]] || usage
+        case $1 in
+            --cli) cli=$2 ;;
+            --cache-dir) cache=$2 ;;
+            --output) out=$2 ;;
+            --reference-ipsw) reference=$2 ;;
+            --offline-catalog) catalog=(--offline --catalog "$(realpath -e -- "$2")") ;;
+            *) usage ;;
+        esac
+        [[ ! ${seen[$1]+set} ]] || usage
+        seen[$1]=1
+        shift 2
+    done
+    # Match by Apple_APFS_ISC type, then verify the kernel parent and
+    # controller. Never guess based on partition number or disk order.
+    pair=$(lsblk --json --list -o KNAME,TYPE,PKNAME,PARTTYPE | jq -er '
+        [.blockdevices[] | select(.type == "part" and .parttype == "69646961-6700-11aa-aa11-00306543ecac")] |
+        if length == 1 then .[0] | [.kname,.pkname] | @tsv
+        else error("Expected exactly one Apple iBoot System Container") end')
+    read -r part parent <<<"$pair"
+    [[ $parent =~ ^nvme[0-9]+n[0-9]+$ && $part =~ ^${parent}p[0-9]+$ ]] || usage
+    [[ $(readlink -e "/sys/class/block/$parent/device/device/driver") == /sys/bus/platform/drivers/nvme-apple ]] ||
+        { echo "The iBoot System Container is not on an Apple NVMe controller" >&2; exit 1; }
+    isc=/dev/$part
+    disk=/dev/$parent
+else
+    (( $# == 7 || $# == 8 )) || usage
+    cli=$1
+    isc=$2
+    disk=$3
+    version=$4
+    build=$5
+    cache=$6
+    out=$7
+    reference=${8:-}
+    [[ $version =~ ^[0-9]+([.][0-9]+)+$ && $build =~ ^[0-9]+[A-Z][0-9A-Za-z]+$ ]] || usage
+    target=(--target "$version")
 fi
-cli=$(realpath -e -- "$1")
-isc=$(realpath -e -- "$2")
-disk=$(realpath -e -- "$3")
-version=$4
-build=$5
-cache=$(realpath -m -- "$6")
-out=$(realpath -m -- "$7")
-[[ -x $cli && -b $isc && -b $disk && $version =~ ^[0-9]+([.][0-9]+)+$ && $build =~ ^[0-9]+[A-Z][0-9A-Za-z]+$ ]] || exit 2
+cli=$(realpath -e -- "$cli")
+isc=$(realpath -e -- "$isc")
+disk=$(realpath -e -- "$disk")
+cache=$(realpath -m -- "$cache")
+out=$(realpath -m -- "$out")
+[[ -f $cli && -x $cli && -b $isc && -b $disk ]] || usage
 [[ $(lsblk -ndo PKNAME "$isc") == "${disk##*/}" ]] || { echo "iSC does not belong to disk" >&2; exit 1; }
+baseline=()
+if [[ -n $reference ]]; then
+    reference=$(realpath -e -- "$reference")
+    [[ -f $reference ]] || usage
+    baseline=(--reference-ipsw "$reference")
+fi
 mkdir -m 700 -- "$out"
 trap 'echo "Preflight stopped. Inspect the partial results in $out" >&2' ERR
 
 # Use sudo for the read-only device inspections only. Keep the network
 # transfer, cache and rehearsal under the calling account.
 live=(sudo -n -- "$cli" sysfw)
-inputs=(--isc "$isc" --disk "$disk" --inspect-nor --target "$version" --json)
+inputs=(--isc "$isc" --disk "$disk" --inspect-nor --json)
 expect() {
     local wanted=$1 file=$2 rc=0
     shift 2
     "$@" >"$file" || rc=$?
-    if [[ $rc != "$wanted" ]] || ! jq -e --argjson code "$wanted" \
+    if [[ $rc != "$wanted" && ! ( $wanted == 0-or-3 && ( $rc == 0 || $rc == 3 ) ) ]] ||
+        ! jq -e --argjson code "$rc" \
         '.exit_code == $code and .installation_authorized == false and .live_commit_ready == false' "$file" >/dev/null
     then
         jq -r '.error // .verdict // .action' "$file" >&2 || true
@@ -36,7 +95,7 @@ expect() {
         return 1
     fi
 }
-expect 3 "$out/before.json" "${live[@]}" status "${inputs[@]}"
+expect 0-or-3 "$out/before.json" "${live[@]}" status "${inputs[@]}" "${target[@]}"
 jq -e '.health.source == "live" and .recovery_container == true and .pending == false and
     .boot_sfr_ticket_match == true and .ean_crc_valid == true and .nor_inspection.sfr_sep_digest_checked == true and
     (.nor_inspection.records | length == 2 and all(.[]; .embedded_signature_checked == true and .pinned_t8103_profile_verified == true)) and
@@ -44,18 +103,41 @@ jq -e '.health.source == "live" and .recovery_container == true and .pending == 
 board=$(jq -er '.board_id' "$out/before.json")
 chip=$(jq -er '.chip_id' "$out/before.json")
 current=$(jq -er '.sfr_current.version' "$out/before.json")
-baseline=()
-if (( $# == 8 )); then
-    reference=$(realpath -e -- "$8")
-    [[ -f $reference ]]
-    baseline=(--reference-ipsw "$reference")
+if $latest; then
+    expect 0-or-3 "$out/check.json" "$cli" sysfw check --current "$current" \
+        --chip-id "$chip" --board-id "$board" "${catalog[@]}" --json
+    version=$(jq -er '.release.version' "$out/check.json")
+    build=$(jq -er '.release.build' "$out/check.json")
+    if jq -e '.newer_available == false' "$out/check.json" >/dev/null; then
+        if [[ $current != "$version" || $(jq -er '.sfr_current.build' "$out/before.json") != "$build" ]]; then
+            echo "No newer release in the catalog and the listed build differs from SFR/current" >&2
+            exit 4
+        fi
+        if [[ -n $reference ]]; then
+            expect 0 "$out/installed.json" "${live[@]}" verify "${inputs[@]}" --include-fud \
+                --offline --ipsw "$reference" --target "$version" --build "$build"
+        fi
+        echo "SFR/current already records the listed release $version ($build). No update performed. Results in $out."
+        exit 0
+    fi
+    jq -e '.newer_available == true and .exit_code == 3' "$out/check.json" >/dev/null
+else
+    jq -e '.exit_code == 3' "$out/before.json" >/dev/null
 fi
+inputs+=(--target "$version")
+expect 6 "$out/plan.json" "${live[@]}" plan --offline --isc "$isc" --disk "$disk" --target "$version" --json
+jq -es '.[1].route == "linux-native" and .[1].plan_target_verdict == "below" and
+    .[1].hardware_writes == false and .[1].sfr_current == .[0].sfr_current and
+    .[1].boot_sfr_ticket_match == true' "$out"/{before,plan}.json >/dev/null
 identity=(--include-peripherals --board-id "$board" --chip-id "$chip" --current "$current" --target "$version")
 echo "Checking Apple restore image for $version ($build) from $current"
-expect 0 "$out/download.json" "$cli" sysfw download "${identity[@]}" --build "$build" --cache-dir "$cache" --json
+expect 0 "$out/download.json" "$cli" sysfw download "${identity[@]}" "${catalog[@]}" --build "$build" --cache-dir "$cache" --json
+if $latest; then
+    jq -es '.[0].release == .[1].release and .[0].product == .[1].product' "$out"/{check,download}.json >/dev/null
+fi
 image=$(jq -er '.path' "$out/download.json")
 expect 6 "$out/preview.json" "${live[@]}" upgrade --include-peripherals --dry-run --offline "${inputs[@]}" "${baseline[@]}" --build "$build" --ipsw "$image"
-if (( $# == 8 )); then
+if [[ -n $reference ]]; then
     jq -e '
         .health.checks.booted_reference.status == "pass" and .health.release == "pass" and
         (.reference.reconstructed|length) == 3 and
