@@ -223,7 +223,7 @@ pub struct NandSnapshotBundle {
 /// Complete, verified offline staging plan produced by `prepare_stage()`.
 pub struct PreparedStage {
     metadata: Option<metadata::Metadata>,
-    unselected: Vec<String>,
+    unselected: Vec<(String, Option<Vec<u8>>)>,
     peripherals: peripheral::Checks,
     pub facts: Facts,
     pub verdict: Verdict,
@@ -1256,7 +1256,13 @@ pub(super) fn verify_installed(
     {
         refuse!("reference LLB disagrees with running iBoot1");
     }
-    nor.reference(&prep.components, &metadata.files)
+    let mut result = nor.reference(&prep.components, &metadata.files)?;
+    let coverage = nor.coverage(&prep.components, &prep.unselected)?;
+    result
+        .as_object_mut()
+        .unwrap()
+        .insert("manifest_coverage".into(), coverage);
+    Ok(result)
 }
 
 /// Verify a local candidate against a read-only inventory. This path cannot
@@ -1597,7 +1603,14 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
     let unselected = unique_dict(entries, "Update Manifest")?
         .iter()
         .filter(|(name, _)| !selected.contains(name.as_str()))
-        .map(|(name, _)| name.clone())
+        .map(|(name, entry)| {
+            let digest = entry
+                .get("Digest")
+                .and_then(PlistValue::as_data)
+                .filter(|d| matches!(d.len(), 32 | 48))
+                .map(<[u8]>::to_vec);
+            (name.clone(), digest)
+        })
         .collect();
     Ok(PreparedStage {
         peripherals,
@@ -2042,8 +2055,7 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
         JsonValue::Array(
             prep.unselected
                 .iter()
-                .cloned()
-                .map(JsonValue::Str)
+                .map(|(k, _)| JsonValue::Str(k.clone()))
                 .collect(),
         ),
     );

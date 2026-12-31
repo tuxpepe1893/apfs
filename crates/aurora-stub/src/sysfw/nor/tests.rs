@@ -287,3 +287,54 @@ fn checks_payloads_against_one_observed_extent() {
     candidate[0].raw_bytes.resize(limit, 0);
     assert!(report.candidate(&candidate).is_err());
 }
+
+#[test]
+fn separates_verified_payloads_from_unread_or_ambiguous_manifest_digests() {
+    let (facts, data) = sample();
+    let ticket = im4m(
+        &[],
+        &[
+            (b"illb", [1; 48]),
+            (b"krnl", [2; 48]),
+            (b"rdsk", [3; 48]),
+            (b"rdtr", [4; 48]),
+            (b"ftap", [5; 48]),
+            (b"rtsc", [6; 48]),
+            (b"ibss", [6; 48]),
+        ],
+    );
+    let report = Report {
+        signers: [[0; 32]; 2],
+        records: decode(&data, &facts).unwrap(),
+        ean: BTreeMap::new(),
+        baseline: Baseline {
+            ticket,
+            ..Default::default()
+        },
+    };
+    let observed = report
+        .coverage(
+            &[],
+            &[
+                ("KernelCache".into(), Some(vec![2; 48])),
+                ("RestoreDeviceTree".into(), Some(vec![4; 48])),
+                ("OtherTree".into(), Some(vec![4; 48])),
+                ("ftap".into(), None),
+                ("iBSS".into(), Some(vec![6; 48])),
+            ],
+        )
+        .unwrap();
+    assert_eq!(observed.get("signed_objects"), Some(&J::Int(7)));
+    assert_eq!(observed.get("verified_payloads"), Some(&J::Int(0)));
+    let declared = observed.get("manifest_only").unwrap();
+    assert_eq!(declared.str_field("krnl"), Some("KernelCache"));
+    assert_eq!(declared.as_object().unwrap().len(), 1);
+    for (field, expected) in [
+        ("entries_without_digest", vec!["ftap"]),
+        ("ambiguous", vec!["ibss", "rdtr", "rtsc"]),
+        ("unmatched", vec!["illb", "rdsk"]),
+    ] {
+        let values = J::Array(expected.into_iter().map(|s| J::Str(s.into())).collect());
+        assert_eq!(observed.get(field), Some(&values));
+    }
+}

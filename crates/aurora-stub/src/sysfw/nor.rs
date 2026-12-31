@@ -559,6 +559,66 @@ impl Report {
         Ok(result)
     }
 
+    /// Report which entries were rehashed from the reference archive, which
+    /// are only matched by a unique manifest digest, and which lack a match.
+    /// This does not select, download or authorize any additional components.
+    pub(crate) fn coverage(
+        &self,
+        components: &[stage::VerifiedComponent],
+        unselected: &[(String, Option<Vec<u8>>)],
+    ) -> Result<J> {
+        use std::collections::BTreeSet;
+        let ticket = Manifest::parse(&self.baseline.ticket)?;
+        let selected = components
+            .iter()
+            .map(stage::tag_name)
+            .collect::<Result<BTreeSet<_>>>()?;
+        let mut by_digest: BTreeMap<&[u8], Vec<&str>> = BTreeMap::new();
+        let mut without_digest = BTreeSet::new();
+        for (key, value) in unselected {
+            if let Some(bytes) = value {
+                by_digest.entry(bytes).or_default().push(key);
+            } else {
+                without_digest.insert(key.as_str());
+            }
+        }
+        let mut counts = BTreeMap::new();
+        for tag in ticket.objects.keys() {
+            if let Some(digest) = ticket.digest(tag) {
+                *counts.entry(digest).or_insert(0usize) += 1;
+            }
+        }
+        let mut matched = BTreeMap::new();
+        let mut absent = Vec::new();
+        let mut unknown = Vec::new();
+        let mut ambiguous = Vec::new();
+        for tag in ticket
+            .objects
+            .keys()
+            .filter(|t| !selected.contains(t.as_str()))
+        {
+            let digest = ticket
+                .digest(tag)
+                .ok_or_else(|| Error::Refused("missing signed digest".into()))?;
+            match by_digest.get(digest).map(Vec::as_slice) {
+                Some([name]) if counts[digest] == 1 => {
+                    matched.insert(tag.clone(), J::Str((*name).into()));
+                }
+                Some(_) => ambiguous.push(J::Str(tag.clone())),
+                None if without_digest.contains(tag.as_str()) => absent.push(J::Str(tag.clone())),
+                None => unknown.push(J::Str(tag.clone())),
+            }
+        }
+        Ok(J::Object(BTreeMap::from([
+            ("signed_objects".into(), J::Int(ticket.objects.len() as i64)),
+            ("verified_payloads".into(), J::Int(selected.len() as i64)),
+            ("manifest_only".into(), J::Object(matched)),
+            ("entries_without_digest".into(), J::Array(absent)),
+            ("ambiguous".into(), J::Array(ambiguous)),
+            ("unmatched".into(), J::Array(unknown)),
+        ])))
+    }
+
     fn current(&self) -> Result<&Record> {
         self.records
             .iter()

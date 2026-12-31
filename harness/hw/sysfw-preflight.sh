@@ -61,9 +61,14 @@ if (( $# == 8 )); then
         (.reference.reconstructed|length) == 3 and
         (.reference.identical_sfr_metadata|length) == 3 and
         all(.reference.identical_sfr_metadata[]; . == true) and
-        .reference.differs_from_current_ticket == [] and .reference.missing_current_digest == []
+        .reference.differs_from_current_ticket == [] and .reference.missing_current_digest == [] and
+        .reference.manifest_coverage.verified_payloads == (.reference.matches_current_ticket | length) and
+        (.reference.manifest_coverage |
+            .signed_objects == (.verified_payloads + (.manifest_only|length) + (.ambiguous|length) +
+                                (.unmatched|length) + (.entries_without_digest|length)))
     ' "$out/preview.json" >/dev/null
     echo "Verified the live boot manifest, IFW, NEFW, SEP and SFR metadata against $current"
+    jq '.reference.manifest_coverage | .manifest_only |= length' "$out/preview.json"
 fi
 expect 4 "$out/stage.json" "$cli" sysfw stage --offline "${identity[@]}" --ipsw "$image" --output "$out/bundle" --json
 expect 0 "$out/verify.json" "$cli" sysfw verify --bundle "$out/bundle" --json

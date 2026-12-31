@@ -119,6 +119,15 @@ a live boot measurement. For a newer build, the preview instead
 lists unchanged, different and unbound tags relative to the installed ticket.
 The older ticket cannot authorize changed payloads.
 
+`reference.manifest_coverage` accounts for the rest of the signed objects.
+Only `verified_payloads` counts bytes checked from the archive. A
+`manifest_only` entry has a unique digest match in the Update identity
+without verification of the corresponding file. Ambiguous, unmatched and
+missing manifest digests are separate. For example, 26B131 on one J313
+yielded 32 verified payloads, 20 additional manifest matches, four entries
+without a digest and two unmatched restore tags (`rdsk`, `rtsc`).
+A release match never certifies the complete archive or the restore path.
+
 The optional `--include-fud` flag adds non-restore IM4Ps under `Firmware/` marked
 `IsFUDFirmware`. These can include GPU, display, input and other coprocessor
 firmware. An Update identity can reference the same ZIP member with
