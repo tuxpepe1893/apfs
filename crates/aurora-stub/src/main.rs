@@ -200,6 +200,8 @@ commands:
                                using the same --include-* selection as stage
       --layout-from <json>     compare a bundle to a J313 --inspect-nor report
       --inspect-archive        check all Update entries in a full J313 IPSW
+      --restore-ipsw <file>    with --inspect-archive, check a J313 Software
+                               Update bundle against this additional full IPSW
                                (with --bundle --ipsw --include-peripherals).
                                Encrypted images need Apple's public key service.
       --inspect-nor --ipsw <file>  compare matching release with the installed ticket
@@ -430,6 +432,7 @@ struct Args {
     sha256: Option<String>,
     signer_sha256: Option<String>,
     reference_ipsw: Option<String>,
+    restore_ipsw: Option<String>,
     layout_from: Option<PathBuf>,
     current: Option<String>,
     fixture_root: Option<PathBuf>,
@@ -1008,6 +1011,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--sha256" => a.sha256.replace(value).map(drop),
             "--signer-sha256" => a.signer_sha256.replace(value).map(drop),
             "--reference-ipsw" => a.reference_ipsw.replace(value).map(drop),
+            "--restore-ipsw" => a.restore_ipsw.replace(value).map(drop),
             "--layout-from" => a.layout_from.replace(value.into()).map(drop),
             "--current" => a.current.replace(value).map(drop),
             "--fixture-root" => a.fixture_root.replace(value.into()).map(drop),
@@ -2381,6 +2385,22 @@ mod tests {
         ])
         .unwrap();
         assert!(sysfw_cli::run(a).is_err());
+    }
+
+    #[test]
+    fn sysfw_restore_comparison_needs_local_separate_archives() {
+        for action in ["stage", "download", "upgrade", "status"] {
+            assert!(parse_args(&["sysfw", action, "--restore-ipsw", "x"]).is_err());
+        }
+        for args in [
+            vec!["sysfw", "verify", "--restore-ipsw", "file"],
+            vec!["sysfw", "verify", "--ipsw", "file", "--restore-ipsw", "file",
+                 "--inspect-archive", "--include-peripherals", "--bundle", "bundle"],
+            vec!["sysfw", "verify", "--ipsw", "file", "--restore-ipsw", "https://example.invalid/",
+                 "--inspect-archive", "--include-peripherals", "--bundle", "bundle"],
+        ] {
+            assert!(matches!(sysfw_cli::run(parse_args(&args).unwrap()), Err(Error::Usage(_))));
+        }
     }
 
     #[test]

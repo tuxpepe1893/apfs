@@ -111,6 +111,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
         "verify" => &[
             "--layout-from",
             "--inspect-archive",
+            "--restore-ipsw",
             "--signer-sha256",
             "--inspect-nor",
             "--inspect-recovery",
@@ -659,7 +660,8 @@ fn inspect_bundle(a: &Args, action: &str, path: &Path) -> Result<u8> {
         let count = stage::bundle::against_ipsw(path, &plan, source, a.sysfw_selection)?;
         root.insert("source_artifacts_verified".into(), J::Int(count as i64));
         if a.inspect_archive {
-            let details = stage::archive::inspect(source, &plan, a.offline)?;
+            let details =
+                stage::archive::inspect(source, &plan, a.offline, a.restore_ipsw.as_deref())?;
             if !a.json {
                 println!("Update archive checks\n{}", details.to_pretty_string())
             }
@@ -741,6 +743,13 @@ pub fn run(a: Args) -> Result<u8> {
         "list" | "check" | "download" => return discovery(action, &a),
         "stage" => return rehearsal(a),
         _ => (),
+    }
+    if let Some(path) = &a.restore_ipsw
+        && (!a.inspect_archive || path.contains("://") || a.ipsw.as_ref() == Some(path))
+    {
+        return Err(usage(
+            "--restore-ipsw requires --inspect-archive and two distinct local sources",
+        ));
     }
     if a.inspect_archive
         && (a.bundle.is_none()

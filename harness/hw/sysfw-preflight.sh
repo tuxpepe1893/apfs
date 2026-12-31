@@ -6,7 +6,7 @@ set -euo pipefail
 umask 077
 usage() {
     echo "Run as an ordinary user with one of these forms" >&2
-    echo "  $0 --latest [--ota | --inspect-archive] [--reference-ota] [--include-ramdisk] [--apticket FILE] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
+    echo "  $0 --latest [--ota] [--inspect-archive] [--reference-ota] [--include-ramdisk] [--apticket FILE] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
     echo "  $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY [INSTALLED_IPSW]" >&2
     exit 2
 }
@@ -62,7 +62,7 @@ if [[ ${1:-} == --latest ]]; then
     done
     if $include_ramdisk && ! $ota && ! $reference_ota; then usage; fi
     if $reference_ota && [[ -n $reference ]]; then usage; fi
-    if $ota && [[ ${archive[0]} == --inspect-archive ]]; then usage; fi
+    if $ota && [[ ${archive[0]} == --inspect-archive ]] && ! $include_ramdisk; then usage; fi
     # A saved catalog forbids any public archive key-service requests.
     if (( ${#catalog[@]} )) && [[ ${archive[0]} == --inspect-archive ]]; then
         echo "--inspect-archive cannot fetch Apple archive keys with --offline-catalog" >&2
@@ -197,6 +197,14 @@ fi
 if $latest && ! $ota; then
     jq -es '.[0].release == .[1].release and .[0].product == .[1].product' "$out"/{check,download}.json >/dev/null
 fi
+if $ota && [[ ${archive[0]} == --inspect-archive ]]; then
+    echo "Checking an independent full restore image of $version ($build) against Software Update"
+    expect 0 "$out/restore-source.json" "$cli" sysfw download "${identity[@]}" --build "$build" --cache-dir "$cache" --json
+    jq -es '.[0].release == .[1].release and .[0].product == .[1].product and
+            .[1].manifest_checked == true' "$out"/{check,restore-source}.json >/dev/null
+    restore=$(jq -er '.path' "$out/restore-source.json")
+    archive+=(--restore-ipsw "$restore")
+fi
 image=$(jq -er '.path' "$out/download.json")
 preview=("${live[@]}" upgrade --include-peripherals --dry-run --offline "${inputs[@]}"
          "${baseline[@]}" "${ticket[@]}" --build "$build" --ipsw "$image")
@@ -288,6 +296,15 @@ if [[ ${archive[0]} == --inspect-archive ]]; then
         .manifest_entries == ((.im4p_sha384|length) + (.timer_subfiles_sha384|length) +
                               (.decoded_image_bytes_sha384_checked|length) +
                               (.partial_package_checks|length) + (.no_file_or_digest|length))' "$out/verify.json" >/dev/null
+    if $ota; then
+        jq -e '.archive_inspection.ota_comparison as $cross |
+            $cross.os_image_sha384_matched == true and $cross.installation_authorized == false and
+            ($cross.different_restore_payloads - ["rdsk","rtsc"] | length) == 0 and
+            $cross.shared_payloads + ($cross.different_restore_payloads | length) + 1 == $cross.checked_payloads and
+            $cross.checked_payloads + (.plan.ota_ticket_requirements.without_payload|length) ==
+              .plan.ota_ticket_requirements.object_count and
+            $cross.manifest_entries_compared == .plan.ota_ticket_requirements.object_count + 7' "$out/verify.json" >/dev/null
+    fi
     jq '.archive_inspection | .im4p_sha384 |= length' "$out/verify.json"
 fi
 trap - ERR

@@ -198,10 +198,18 @@ pub(super) fn check_ota(
     Ok(result)
 }
 
-/// Only a local J313 IPSW and the same release and variant as a verified
-/// rehearsal. The caller separately compares all staged artifacts.
-pub(crate) fn inspect(path: &str, plan: &J, offline: bool) -> Result<J> {
-    if path.contains("://") {
+/// Inspect a local J313 restore image. When the rehearsal came from
+/// Software Update, a separate restore image of the exact same build
+/// supplies the decoded OS image and an independent payload comparison.
+pub(crate) fn inspect(
+    source_path: &str,
+    plan: &J,
+    offline: bool,
+    restore: Option<&str>,
+) -> Result<J> {
+    use super::ota::compare;
+    let path = restore.unwrap_or(source_path);
+    if path.contains("://") || source_path.contains("://") {
         refuse!("archive inspection requires a local IPSW")
     }
     require_regular_file(Path::new(path), "--ipsw")?;
@@ -217,7 +225,10 @@ pub(crate) fn inspect(path: &str, plan: &J, offline: bool) -> Result<J> {
     };
     if plan.str_field("ipsw_version") != Some(&release.version)
         || plan.str_field("ipsw_build") != Some(&release.build)
-        || plan.str_field("variant") != Some(&id.variant)
+        || (restore.is_none() && plan.str_field("variant") != Some(&id.variant))
+        || (restore.is_some()
+            && (plan.str_field("variant") != Some("Customer Software Update")
+                || id.variant != "Customer Upgrade Install (IPSW)"))
         || plan.str_field("device_class") != Some(&id.device_class)
         || plan.str_field("board_id") != Some("0x26")
         || plan.str_field("chip_id") != Some("0x8103")
@@ -226,9 +237,15 @@ pub(crate) fn inspect(path: &str, plan: &J, offline: bool) -> Result<J> {
         refuse!("Update archive identity differs from rehearsal")
     }
     let packages = peripheral::load(&zip, prefix, id.entries)?;
-    if plan.get("peripheral_checks") != Some(&J::Object(packages.reports.clone())) {
-        refuse!("peripheral package checks differ from rehearsal")
-    }
+    let compared = if restore.is_some() {
+        compare::auxiliary_files(&zip, plan, packages.reports.clone())?;
+        Some(compare::manifests(source_path, id.entries, &release)?)
+    } else {
+        if plan.get("peripheral_checks") != Some(&J::Object(packages.reports.clone())) {
+            refuse!("peripheral package checks differ from rehearsal")
+        }
+        None
+    };
     let mut disk = BTreeMap::new();
     let mut objects = BTreeMap::new();
     let mut timers = BTreeMap::new();
@@ -342,7 +359,17 @@ pub(crate) fn inspect(path: &str, plan: &J, offline: bool) -> Result<J> {
     if objects.len() + timers.len() + images.len() + partial.len() + absent.len() != entries.len() {
         refuse!("incomplete Update archive inspection");
     }
-    Ok(J::Object(BTreeMap::from([
+    let comparison = if let Some(count) = compared {
+        let mut report = compare::objects(plan, id.entries, &objects)?;
+        report
+            .as_object_mut()
+            .unwrap()
+            .insert("manifest_entries_compared".into(), J::Int(count as i64));
+        Some(report)
+    } else {
+        None
+    };
+    let mut result = BTreeMap::from([
         ("manifest_entries".into(), J::Int(entries.len() as i64)),
         ("im4p_sha384".into(), J::Object(objects)),
         ("timer_subfiles_sha384".into(), J::Object(timers)),
@@ -355,7 +382,11 @@ pub(crate) fn inspect(path: &str, plan: &J, offline: bool) -> Result<J> {
         ("base_system_root_matched".into(), J::Bool(true)),
         ("base_system_release_matched".into(), J::Bool(true)),
         ("installation_authorized".into(), J::Bool(false)),
-    ])))
+    ]);
+    if let Some(report) = comparison {
+        result.insert("ota_comparison".into(), report);
+    }
+    Ok(J::Object(result))
 }
 
 #[cfg(test)]

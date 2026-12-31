@@ -4,6 +4,7 @@
 //! builder deliberately omits. Only validate the public component inputs
 //! here. There is no request, device identifier, or nonce generation.
 
+pub(super) mod compare;
 pub(super) mod restore;
 use super::{
     JsonValue as J, PlistValue as P, Result, VerifiedComponent, archive, refuse, unique_dict,

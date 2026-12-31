@@ -33,7 +33,8 @@ compares it to the running machine. Either option works independently.
 Apple can remove old products from the catalog. If the installed release
 is unavailable, omit the reference or supply `--reference-ipsw FILE`.
 Without `--ota`, the candidate comes from the full UniversalMac restore
-image, which can exceed 25 GB. Use this path for `--inspect-archive`.
+image, which can exceed 25 GB. The full archive check can also compare
+both sources with `--ota --include-ramdisk --inspect-archive`.
 
 `--latest` requires one Apple iBoot System Container by GPT type and checks
 that its parent is an internal Apple NVMe disk. It selects the newest
@@ -395,6 +396,33 @@ bundle staged with `--include-peripherals`, run as an ordinary user
 ```sh
 aurora-stub sysfw verify --bundle "$BUNDLE" --ipsw "$IPSW" \
     --include-peripherals --inspect-archive --json
+```
+
+To verify an expanded OTA bundle against both its original source and a
+separate local IPSW for the same build, use the following command.
+
+```sh
+aurora-stub sysfw verify --bundle "$BUNDLE" --ipsw "$OTA" \
+    --restore-ipsw "$IPSW" --include-peripherals --inspect-archive --json
+```
+
+The source reconstruction first checks the OTA artifacts. The reader
+then checks the full restore identity, including the decoded OS disk
+image, and compares all component fields outside the packaging-specific
+`Info` dictionaries. Only the `RestoreRamDisk` and `RestoreTrustCache`
+digests may differ. Each is independently checked in its own source.
+The comparison also checks all three release metadata files, the four
+peripheral reports, the effective Image4 types and the OS image digest
+from the OTA manifest. It never substitutes one source's restore files
+for the other's. The result appears under `archive_inspection.ota_comparison`.
+
+The hardware command can obtain both sources and the installed OTA
+reference in the same run. The extra IPSW is large even with a populated
+OTA cache.
+
+```sh
+harness/hw/sysfw-preflight.sh --latest --ota --reference-ota \
+    --include-ramdisk --inspect-archive
 ```
 
 This inspects the selected Update identity, including restore and OS assets
