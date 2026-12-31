@@ -182,7 +182,7 @@ across machines. These examples need permission to read the devices.
 ```sh
 sudo aurora-stub sysfw status --isc "$ISC" --disk "$DISK" --json
 sudo aurora-stub sysfw history --isc "$ISC"
-sudo aurora-stub sysfw plan --isc "$ISC" --route macos-update --target 27.3.1
+sudo aurora-stub sysfw plan --isc "$ISC" --disk "$DISK" --target 27.3.1 --offline
 ```
 
 * `SFR/current/SystemVersion.plist` records an installed version and build.
@@ -196,9 +196,14 @@ sudo aurora-stub sysfw plan --isc "$ISC" --route macos-update --target 27.3.1
 * Even an empty `SFR/proposed` directory can indicate an interrupted update.
   A pending proposal or contradictory records block planning another update.
   A recovery container in the GPT only establishes its presence.
-* `plan` prints the steps for a route. Its default is `dfu-update`. Other
-  advisory routes are `macos-update`, `recovery-install` and `installer-usb`.
-  `stub-finish` and `linux-native` are refused. No route runs a command.
+* `plan` defaults to `linux-native` on a single machine. It reports the
+  remaining requirements for this boot backend and exits 6 if an upgrade
+  is needed or the evidence is insufficient. A newer `--ipsw` raises
+  `plan_target` above the requested minimum. This plan check reads the
+  manifest. Use `upgrade --dry-run` to check the payloads. Other advisory
+  routes require an explicit `--route` (`dfu-update`, `macos-update`,
+  `recovery-install` or `installer-usb`). `stub-finish` stays disabled.
+  No route runs a command or changes the boot configuration.
 
 The following unprivileged example uses the 2020 M1 MacBook Air
 (`MacBookAir10,1`, J313AP, T8103). Substitute the identifiers and installed

@@ -1470,8 +1470,8 @@ pub enum Route {
     /// A Linux-made stub whose own recoveryOS installs the update.
     /// Refused: it does not work on hardware (see `route_steps`).
     StubFinish,
-    /// Linux writes system firmware (SPI NOR or PCIe NAND + EAN) and
-    /// iSCPreboot itself. Refused until protocol and fallback milestones pass.
+    /// Single-machine Linux checks and offline rehearsal. The CLI returns
+    /// the blocked status when an update is needed. No live installer.
     LinuxNative,
 }
 
@@ -1610,12 +1610,13 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
              stalls at the Apple logo and never offers the update (T8140 on 26.6.2 system firmware with a 27.2 stub, \
              2026-12-07, with and without a Data volume); use macos-update, recovery-install or dfu-update"
         ),
-        Route::LinuxNative => refuse!(
-            "linux-native live writes are not implemented and stay refused: while ADT exposes SPI NOR vs PCIe NAND (0x0e) \
-             and EAN (0x0d) storage, the kernel ANS/NOR write interfaces, TSS AP/SEP nonce slot acquisition, and \
-             post-reboot SFR/SEP commit semantics are not yet closed on hardware; use `aurora-stub sysfw stage --ipsw <path> \
-             --dry-run` (or `--output <dir>`) for offline staging verification and fixture builds"
-        ),
+        Route::LinuxNative => vec![
+            s("Inspect the running firmware, SFR/current and boot storage with sysfw status --isc <iSCPreboot> --disk <disk>. On J313 add --inspect-nor."),
+            format!("Select a compatible release at or above {target} with sysfw check, then verify its Update identity and payloads with sysfw download."),
+            s("Run sysfw upgrade --dry-run --offline with the local IPSW. On J313 use --inspect-nor and --reference-ipsw to compare this boot with the installed release."),
+            s("Use sysfw stage --offline --output <new-directory> and sysfw verify --bundle <directory> to check the local files."),
+            s("Stop here. Live authorization, installation and recovery remain unavailable."),
+        ],
     })
 }
 
@@ -1642,7 +1643,7 @@ pub fn update_identities(manifest: &Value, board: u64, chip: u64) -> Vec<(String
         .collect()
 }
 
-fn check_ipsw(location: &str, facts: &Facts, target: &str) -> Result<Vec<String>> {
+fn check_ipsw(location: &str, facts: &Facts, target: &str) -> Result<(String, Vec<String>)> {
     let src = crate::source::open(location)?;
     let zip = crate::zip::Archive::open(src)?;
     let (manifest, _) = crate::sysfw_stage::open_manifest(&zip)?;
@@ -1657,7 +1658,7 @@ fn check_ipsw(location: &str, facts: &Facts, target: &str) -> Result<Vec<String>
     }
     let Some((board, chip)) = facts.identity else {
         details.push("IPSW: identity unknown (give --isc)".into());
-        return Ok(details);
+        return Ok((version.to_string(), details));
     };
     let ids = update_identities(&manifest, board, chip);
     if ids.is_empty() {
@@ -1666,7 +1667,7 @@ fn check_ipsw(location: &str, facts: &Facts, target: &str) -> Result<Vec<String>
     for (variant, class) in ids {
         details.push(format!("IPSW: Update identity {class} {variant:?}"));
     }
-    Ok(details)
+    Ok((version.to_string(), details))
 }
 
 /// A fixture always describes another system. Do not fill gaps in it with
@@ -1867,6 +1868,7 @@ fn check_recovery_container(facts: &Facts) -> Result<&'static str> {
 
 pub struct Plan {
     pub route: Route,
+    pub target: String,
     pub evidence: Vec<String>,
     pub steps: Vec<String>,
 }
@@ -1880,7 +1882,7 @@ pub fn make_plan(
 ) -> Result<Plan> {
     facts.require_complete_inputs()?;
     let route = match route {
-        None => Route::DfuUpdate,
+        None => Route::LinuxNative,
         Some(r) => Route::parse(r).ok_or_else(|| {
             crate::Error::Usage(
                 "--route is dfu-update, recovery-install, macos-update, installer-usb, stub-finish or linux-native"
@@ -1893,19 +1895,28 @@ pub fn make_plan(
             "resolve the pending or contradictory system firmware records before planning another update"
         );
     }
-    let mut steps = route_steps(route, target)?;
-    let mut evidence = match ipsw {
+    let (version, mut evidence) = match ipsw {
         Some(location) => check_ipsw(location, facts, target)?,
-        None => Vec::new(),
+        None => (target.to_string(), Vec::new()),
     };
-    if route == Route::DfuUpdate {
+    if matches!(route, Route::DfuUpdate | Route::LinuxNative) {
         evidence.push(check_recovery_container(facts)?.into());
     }
-    if verdict == Verdict::Meets {
+    // A new local image can raise the goal above a floor that is already
+    // satisfied. Never tell the user it is installed just because the older
+    // minimum is met.
+    let goal = if route == Route::LinuxNative {
+        version
+    } else {
+        target.to_string()
+    };
+    let mut steps = route_steps(route, &goal)?;
+    if verdict == Verdict::Meets && facts.verdict(&goal) == Verdict::Meets {
         steps.clear();
     }
     Ok(Plan {
         route,
+        target: goal,
         evidence,
         steps,
     })
@@ -2177,7 +2188,8 @@ mod tests {
         };
         let v = f.verdict("27.2");
         assert_eq!(v, Verdict::Meets);
-        assert!(plan(&f, v, Some("linux-native"), None, "27.2").is_err());
+        let met = make_plan(&f, v, Some("linux-native"), None, "27.2").unwrap();
+        assert!(met.steps.is_empty());
         assert!(plan(&f, v, Some("nor"), None, "27.2").is_err());
         let missing = std::env::temp_dir().join("aurora-stub-sysfw-no-such.ipsw");
         assert!(plan(&f, v, None, Some(missing.to_str().unwrap()), "27.2").is_err());
@@ -2186,7 +2198,14 @@ mod tests {
             chosen_system_fw: Some("26.2".into()),
             ..Default::default()
         };
-        assert!(plan(&below, Verdict::Below, Some("linux-native"), None, "27.2").is_err());
+        for route in [None, Some("linux-native")] {
+            let read_only = make_plan(&below, Verdict::Below, route, None, "27.2").unwrap();
+            assert_eq!(read_only.route, Route::LinuxNative);
+            assert_eq!(read_only.target, "27.2");
+            let steps = read_only.steps.join(" ");
+            assert!(steps.contains("upgrade --dry-run"));
+            assert!(!steps.contains("DFU") && !steps.contains("macOS"));
+        }
         assert_eq!(
             plan(&below, Verdict::Below, Some("dfu-update"), None, "27.2").unwrap(),
             Verdict::Below
@@ -2307,7 +2326,7 @@ mod tests {
     #[test]
     fn routes() {
         assert!(route_steps(Route::DfuUpdate, "27.2").unwrap().len() > 3);
-        assert!(route_steps(Route::LinuxNative, "27.2").is_err());
+        assert!(route_steps(Route::LinuxNative, "27.2").unwrap().last().unwrap().contains("Stop here"));
         assert!(route_steps(Route::StubFinish, "27.2").is_err());
         assert!(
             route_steps(Route::MacosUpdate, "27.2")

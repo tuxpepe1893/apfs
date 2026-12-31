@@ -115,6 +115,18 @@ check_json 2 '.action == "error" and (.error | contains("--inspect-nor"))' \
 check_json 3 '.soc == "t8103" and .board == "j313" and .verdict == "below" and
     .installed == "27.2" and .boot_region_bytes == 4325376 and .nor_writable == false' \
     status "${snapshot[@]}" --target 27.3.1
+check_json 6 '.route == "linux-native" and .hardware_writes == false and
+    .plan_target == "27.3.1" and .plan_target_verdict == "below" and
+    (.open_live_commit_gates[0] | contains("SPI NOR is read-only")) and
+    all(.steps[]; (contains("DFU") or contains("macOS")) | not)' \
+    plan "${snapshot[@]}" --target 27.3.1 --offline
+check_json 0 '.route == "linux-native" and .steps == [] and .hardware_writes == false' \
+    plan "${snapshot[@]}" --target 27.2 --route linux-native --offline
+check_json 6 '.route == "linux-native" and .minimum_version_verdict == "meets" and
+    .plan_target == "27.3.1" and .plan_target_verdict == "below"' \
+    plan "${snapshot[@]}" --target 27.2 --ipsw "$ipsw" --offline
+check_json 3 '.route == "dfu-update" and .verdict == "below"' \
+    plan "${snapshot[@]}" --route dfu-update --target 27.3.1 --offline
 check_json 3 '.route == "macos-update" and .verdict == "below" and (.steps | length > 0)' \
     plan "${snapshot[@]}" --route macos-update --target 27.3.1 --offline
 # A matching iBoot and /chosen cannot establish an exact build without SFR.

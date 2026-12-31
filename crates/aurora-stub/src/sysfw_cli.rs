@@ -868,8 +868,18 @@ pub fn run(a: Args) -> Result<u8> {
             println!("{}", health.human());
         }
     }
+    let mut blocked_plan = false;
     if action == "plan" {
         let plan = sysfw::make_plan(&f, verdict, a.route.as_deref(), a.ipsw.as_deref(), target)?;
+        if plan.route == sysfw::Route::LinuxNative {
+            blocked_plan = !plan.steps.is_empty();
+            root.insert("hardware_writes".into(), J::Bool(false));
+            root.insert("plan_target".into(), J::Str(plan.target.clone()));
+            root.insert(
+                "plan_target_verdict".into(),
+                J::Str(f.verdict(&plan.target).label().into()),
+            );
+        }
         root.insert("route".into(), J::Str(plan.route.name().into()));
         root.insert("evidence".into(), strings(&plan.evidence));
         root.insert("steps".into(), strings(&plan.steps));
@@ -879,7 +889,7 @@ pub fn run(a: Args) -> Result<u8> {
                 println!("  {line}");
             }
             if plan.steps.is_empty() {
-                println!("  Already meets {target}");
+                println!("  Already meets {}", plan.target);
             }
             for (index, line) in plan.steps.iter().enumerate() {
                 println!("  {}. {line}", index + 1);
@@ -899,8 +909,10 @@ pub fn run(a: Args) -> Result<u8> {
             println!("Device authorization, activation and recovery remain unverified.");
         }
     }
-    let code = if action == "upgrade" {
-        if let Some(path) = a.ipsw.as_deref() {
+    let code = if action == "upgrade" || blocked_plan {
+        if action == "upgrade"
+            && let Some(path) = a.ipsw.as_deref()
+        {
             if inputs == Inputs::Host && (f.sfr.is_none() || f.isc_identity.is_none()) {
                 refuse!(
                     "checking a candidate on this Mac requires --isc with its current SFR ticket"
@@ -937,7 +949,7 @@ pub fn run(a: Args) -> Result<u8> {
             root.insert("candidate".into(), candidate);
         }
         root.insert("hardware_writes".into(), J::Bool(false));
-        let mut gates: Vec<_> = stage::OPEN_LIVE_COMMIT_GATES
+        let mut gates: Vec<_> = stage::open_live_commit_gates(&f)
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -959,7 +971,9 @@ pub fn run(a: Args) -> Result<u8> {
         ) {
             gates.push("System recovery container presence has not been confirmed".into());
         }
-        if f.ean_summary.is_some() && f.recorded_ifw().is_none() {
+        if f.ean_summary.is_none() {
+            gates.push("No checked EAN directory".into());
+        } else if f.recorded_ifw().is_none() {
             gates.push("No unique EAN IFW header matches SFR/current".into());
         }
         if !health.power_ok() {

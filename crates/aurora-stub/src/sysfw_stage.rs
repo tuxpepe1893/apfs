@@ -60,13 +60,27 @@ pub const NAND_DESC_MAX_IMAGES: usize = 32;
 pub const NAND_DESC_LEN: usize = 4096;
 
 /// Remaining gates that keep live hardware flashing refused.
-pub const OPEN_LIVE_COMMIT_GATES: [&str; 5] = [
-    "M2a-storage: kernel ANS 0x0e opcode 0xe1/0xe2 ioctl and SPI NOR candidate-header A/B commit",
-    "M2b-nonces: Linux AP (BNCH) and SEP (snon) nonce slot acquisition without state corruption",
-    "M2c-promotion: post-reboot SFR/SEP commit and peripheral Stage-2 proof without boot-command=upgrade",
-    "M3-kernel: opt-in kernel interfaces for firmware storage and nonce query/commit",
-    "M5-recovery: proven per-Mac DFU revive and physical A/B fallback before live writes",
-];
+pub(crate) fn open_live_commit_gates(facts: &Facts) -> [&'static str; 5] {
+    let storage = match facts.adt_storage.as_ref().map(|a| a.boot_backend()) {
+        Some(BootBackend::SpiNor(_)) if facts.nor_firmware_writable() == Some(false) => {
+            "M2a-storage: SPI NOR is read-only. No verified atomic NOR and EAN transaction is available."
+        }
+        Some(BootBackend::SpiNor(_)) => {
+            "M2a-storage: No verified atomic SPI NOR and EAN transaction is available."
+        }
+        Some(BootBackend::PcieNand { .. }) => {
+            "M2a-storage: No verified atomic ANS boot snapshot and EAN transaction is available."
+        }
+        _ => "M2a-storage: Identify the boot backend and verify an atomic firmware transaction.",
+    };
+    [
+        storage,
+        "M2b-nonces: No supported fresh AP and SEP authorization for the target firmware.",
+        "M2c-promotion: SFR promotion, SEP commit, policy renewal and peripheral updates are unverified.",
+        "M3-kernel: Linux needs a supported interface for firmware authorization and commit.",
+        "M5-recovery: On-device fallback and recovery have not been proven for this Mac.",
+    ]
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Selection {
@@ -2247,7 +2261,7 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
         .collect();
     root.insert("artifacts".into(), JsonValue::Array(art_arr));
 
-    let gates: Vec<JsonValue> = OPEN_LIVE_COMMIT_GATES
+    let gates: Vec<JsonValue> = open_live_commit_gates(&prep.facts)
         .iter()
         .map(|g| JsonValue::Str((*g).to_string()))
         .collect();
@@ -2345,7 +2359,7 @@ pub fn print_stage_summary(prep: &PreparedStage) {
         );
     }
     println!("  open gates before live Mac writes:");
-    for gate in OPEN_LIVE_COMMIT_GATES {
+    for gate in open_live_commit_gates(&prep.facts) {
         println!("    - {gate}");
     }
 }

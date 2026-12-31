@@ -203,13 +203,12 @@ commands:
                     EAN inventory) against a target macOS; reads only; exit 3
                     when below the target, 4 when unknown, 5 when iSCPreboot and
                     the running firmware disagree
-  sysfw plan        status, then the steps that would raise the system
-                    firmware by one route (dry run; there is no write path)
-      --target <version>       the stub macOS it must carry (default 27.2)
-      --route <route>          dfu-update (default, proven) | recovery-install |
-                               macos-update (proven) | installer-usb (full
-                               install only) | stub-finish (refused) |
-                               linux-native (refused)
+  sysfw plan        show the single-machine Linux checks and remaining
+                    blockers. Exit 6 if that route needs a live installation.
+      --target <version>       minimum system firmware version (default 27.2)
+      --route <route>          linux-native (default, checks only) | dfu-update |
+                               recovery-install | macos-update | installer-usb
+                               (full install only) | stub-finish (refused)
       --ipsw <file|https URL>  check the IPSW has an Update identity for this Mac
       --isc <path>             the iSCPreboot partition (strongly recommended)
       --disk <path>            the whole internal disk (or a GPT image), read
