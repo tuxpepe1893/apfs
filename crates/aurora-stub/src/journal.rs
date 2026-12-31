@@ -291,8 +291,7 @@ impl Journal {
         if bytes != self.encode_prefix(self.steps.len()).as_bytes() {
             refuse!("journal changed before closing the update");
         }
-        archive_exclusive(&self.path, &done)?;
-        sync_dir(&self.path)?;
+        let done = archive_available(&self.path, done)?;
         self.closed_sha256 = Some(hex(&crate::hash::sha256(&bytes)));
         self.steps.clear();
         self.baseline = None;
@@ -427,6 +426,13 @@ pub(crate) fn archive_stale(path: &Path) -> Result<PathBuf> {
 fn archive_stale_at(path: &Path, stamp: u64) -> Result<PathBuf> {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".stale-{stamp}"));
+    archive_available(path, name.into())
+}
+
+// Finalization and stale-journal preservation can both happen twice in
+// one clock tick. Never replace an older receipt or retry other errors.
+fn archive_available(path: &Path, base: PathBuf) -> Result<PathBuf> {
+    let name = base.into_os_string();
     let mut kept = PathBuf::from(&name);
     let mut suffix = 0u64;
     loop {
@@ -517,6 +523,22 @@ mod tests {
             Err(Error::Refused(reason)) if reason.contains(":2: malformed journal")
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), bad_step);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_closes_keep_each_archive() {
+        let dir = std::env::temp_dir().join(format!("closed-archive-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let live = dir.join("update.journal");
+        let done = dir.join("update.journal.done-42");
+        fs::write(&done, b"first").unwrap();
+        fs::write(&live, b"second").unwrap();
+        let kept = archive_available(&live, done.clone()).unwrap();
+        assert_eq!(kept, dir.join("update.journal.done-42.1"));
+        assert_eq!(fs::read(done).unwrap(), b"first");
+        assert_eq!(fs::read(kept).unwrap(), b"second");
+        assert!(!live.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
