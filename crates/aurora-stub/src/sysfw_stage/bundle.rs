@@ -36,7 +36,11 @@ pub(super) fn component_name(key: &str) -> Result<()> {
 
 fn artifact_name(rel: &str) -> Result<()> {
     match rel {
-        "sfr-proposed/SystemVersion.plist"
+        "metadata/SystemVersion.plist"
+        | "metadata/RestoreVersion.plist"
+        | "metadata/bootcaches.plist"
+        | "sfr-proposed/bootcaches.plist"
+        | "sfr-proposed/SystemVersion.plist"
         | "sfr-proposed/RestoreVersion.plist"
         | "sfr-proposed/apticket.der"
         | "sfr-proposed/sep-firmware.img4"
@@ -50,6 +54,7 @@ fn artifact_name(rel: &str) -> Result<()> {
         _ => {
             let Some(key) = rel
                 .strip_prefix("nor/")
+                .or_else(|| rel.strip_prefix("fud/"))
                 .and_then(|s| s.strip_suffix(".img4"))
                 .or_else(|| {
                     rel.strip_prefix("payloads/")
@@ -213,10 +218,26 @@ pub(super) fn publish(out: &Path, args: &StageArgs, prep: &PreparedStage) -> Res
         Ok(())
     };
     if prep.personalized {
+        for c in prep
+            .components
+            .iter()
+            .filter(|c| c.role == ComponentRole::FirmwareUpdate)
+        {
+            let bytes = c
+                .stitched_img4
+                .as_deref()
+                .ok_or_else(|| Error::Refused("missing FUD IMG4".into()))?;
+            write(&format!("fud/{}.img4", c.manifest_key), bytes)?;
+        }
         for (name, bytes) in sfr_proposed_files(prep)? {
             write(&format!("sfr-proposed/{name}"), &bytes)?;
         }
     } else {
+        if let Some(metadata) = &prep.metadata {
+            for (name, bytes) in &metadata.files {
+                write(&format!("metadata/{name}"), bytes)?;
+            }
+        }
         // Raw IM4Ps are not installable IMG4s. Never put them into an SFR
         // proposal or give them a personalized firmware extension.
         for component in &prep.components {
@@ -358,6 +379,8 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
         roles.insert(role);
         if !personalized {
             required.insert(format!("payloads/{key}.im4p"));
+        } else if role == ComponentRole::FirmwareUpdate.as_str() {
+            required.insert(format!("fud/{key}.img4"));
         } else if plan.get("nor_regions").is_some() && role == ComponentRole::PrimaryBoot.as_str() {
             required.insert(format!("nor/{key}.img4"));
         }
@@ -368,6 +391,20 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
         || ean && !has(ComponentRole::EanFirmware)
     {
         refuse!("missing required firmware in staging plan");
+    }
+    if plan.get("ipsw_metadata").is_some() && flag(plan, "ipsw_metadata")? {
+        let prefix = if personalized {
+            "sfr-proposed"
+        } else {
+            "metadata"
+        };
+        for name in [
+            "SystemVersion.plist",
+            "RestoreVersion.plist",
+            "bootcaches.plist",
+        ] {
+            required.insert(format!("{prefix}/{name}"));
+        }
     }
     if personalized {
         for key in [

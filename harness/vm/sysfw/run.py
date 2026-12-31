@@ -32,9 +32,9 @@ def cached_update(archive):
     components = {}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as image:
-        for name, tag in (("LLB", "illb"), ("SEP", "sepi")):
+        for name, tag in (("LLB", "illb"), ("SEP", "sepi"), ("ANE", "anef")):
             # Short DER sequence with three IA5 strings and a three-byte octet
-            # string. Both test payloads have the same size but different hashes.
+            # string. The test payloads have the same size but different hashes.
             body = b"\x16\x04IM4P\x16\x04" + tag.encode() + b"\x16\x04test\x04\x03" + name.encode()
             payload = b"\x30" + bytes([len(body)]) + body
             path = f"Firmware/{name}.im4p"
@@ -43,6 +43,7 @@ def cached_update(archive):
                 "Info": {"Path": path, "Img4PayloadType": tag},
                 "Digest": hashlib.sha384(payload).digest(),
             }
+        components["ANE"]["Info"]["IsFUDFirmware"] = True
         identity = {
             "ApBoardID": "0x26", "ApChipID": "0x8103", "ApSecurityDomain": "0x1",
             "Info": {"DeviceClass": "j313ap", "RestoreBehavior": "Update",

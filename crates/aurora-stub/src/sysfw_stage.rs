@@ -15,6 +15,7 @@
 //! startup selection, nonce mutation or boot transition is implemented here.
 
 pub mod bundle;
+mod metadata;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -84,6 +85,7 @@ pub struct StageArgs {
     pub stage_isc_image: Option<PathBuf>,
     pub stage_ean_image: Option<PathBuf>,
     pub swap_ean: bool,
+    pub include_fud: bool,
 }
 
 /// Logical destination bucket for a BuildManifest component, derived purely
@@ -98,6 +100,7 @@ pub enum ComponentRole {
     SepPatches,
     SystemRecovery,
     PeripheralFtab,
+    FirmwareUpdate,
     Other,
 }
 
@@ -111,6 +114,7 @@ impl ComponentRole {
             ComponentRole::SepFirmware => "sep-firmware",
             ComponentRole::SepPatches => "sep-patches",
             ComponentRole::SystemRecovery => "system-recovery",
+            ComponentRole::FirmwareUpdate => "fud-im4p",
             ComponentRole::PeripheralFtab => "peripheral-ftab",
             ComponentRole::Other => "other",
         }
@@ -125,6 +129,7 @@ impl ComponentRole {
                 | ComponentRole::EanNonEssential
                 | ComponentRole::SepFirmware
                 | ComponentRole::SepPatches
+                | ComponentRole::FirmwareUpdate
         )
     }
 }
@@ -191,6 +196,8 @@ pub struct NandSnapshotBundle {
 
 /// Complete, verified offline staging plan produced by `prepare_stage()`.
 pub struct PreparedStage {
+    metadata: Option<metadata::Metadata>,
+    unselected: Vec<String>,
     pub facts: Facts,
     pub verdict: Verdict,
     pub target_floor: String,
@@ -526,6 +533,7 @@ pub(super) fn matching_ifw(
             key: entry.key.clone(),
             generation: header.generation,
             matches_sfr: header.boot_manifest_hash == recorded.as_slice(),
+            ticket_digest: header.boot_manifest_hash.try_into().unwrap(),
         });
     }
     let mut readback = [0; EAN_HEADER_LEN];
@@ -844,14 +852,15 @@ pub(super) fn check_download_payloads(
     manifest: &PlistValue,
     pair: (u64, u64),
     facts: &Facts,
+    include_fud: bool,
 ) -> Result<usize> {
     let update = checked_update(manifest, Some(pair), None, facts)?;
-    Ok(verify_components(zip, "", update.entries, None)?.len())
+    Ok(verify_components(zip, "", update.entries, None, include_fud)?.len())
 }
 
 /// Verify identity and property types only. No live nonce or authorization is
 /// available in an offline rehearsal, including when an iSC image is supplied.
-fn verify_stage_ticket(
+pub(crate) fn verify_stage_ticket(
     bytes: &[u8],
     board: u64,
     chip: u64,
@@ -913,6 +922,7 @@ fn validate_component_info(key: &str, entry: &PlistValue) -> Result<ComponentRol
         unique_dict(info, "component Info")?;
         for flag in [
             "IsFTAB",
+            "IsFUDFirmware",
             "IsiBootEANFirmware",
             "IsiBootNonEssentialFirmware",
             "IsFirmwarePayload",
@@ -946,13 +956,28 @@ fn verify_components(
     prefix: &str,
     manifest: &PlistValue,
     ticket: Option<(&Manifest, &[u8])>,
+    include_fud: bool,
 ) -> Result<Vec<VerifiedComponent>> {
     let entries = unique_dict(manifest, "Update Manifest")?;
     let mut components = Vec::new();
     let mut tags = BTreeSet::new();
     let mut remaining = MAX_STAGE_BYTES;
     for (key, entry) in entries {
-        let role = validate_component_info(key, entry)?;
+        let mut role = validate_component_info(key, entry)?;
+        // This flag also covers filesystem metadata, trust caches and
+        // restore-only assets. Only opt in to Update firmware IM4Ps here.
+        if include_fud
+            && role == ComponentRole::Other
+            && !key.starts_with("Restore")
+            && !key.contains(",Restore")
+            && let Some(info) = entry.get("Info")
+            && info.get("IsFUDFirmware").and_then(PlistValue::as_bool) == Some(true)
+            && info
+                .string_at(&["Path"])
+                .is_some_and(|p| p.starts_with("Firmware/") && p.ends_with(".im4p"))
+        {
+            role = ComponentRole::FirmwareUpdate;
+        }
         if !role.requires_im4p_payload() {
             continue;
         }
@@ -1101,6 +1126,8 @@ pub(super) fn preview_upgrade(
     path: &str,
     target: Option<&str>,
     build: Option<&str>,
+    nor: Option<&sysfw::nor::Report>,
+    include_fud: bool,
 ) -> Result<JsonValue> {
     require_regular_file(Path::new(path), "--ipsw")?;
     if facts.system_firmware().is_none() {
@@ -1108,6 +1135,7 @@ pub(super) fn preview_upgrade(
     }
     let args = StageArgs {
         ipsw: path.into(),
+        include_fud,
         target: target.map(str::to_owned),
         ..StageArgs::default()
     };
@@ -1116,7 +1144,25 @@ pub(super) fn preview_upgrade(
     {
         refuse!("candidate does not match the requested release");
     }
-    Ok(build_plan_json(&prep, &[]))
+    let mut plan = build_plan_json(&prep, &[]);
+    if let Some(report) = nor {
+        let Some(iboot) = plan.str_field("expected_iboot") else {
+            refuse!("NOR candidate has no recognizable LLB version");
+        };
+        let boot_version = |name: &str| crate::firmware::parse_iboot_version(name);
+        let current = facts.chosen_iboot1.as_deref().and_then(boot_version);
+        let expected = boot_version(iboot);
+        if !matches!((current,expected),(Some(a),Some(b)) if !sysfw::iboot_lt(&b,&a)) {
+            refuse!(
+                "candidate boot firmware is older than the running iBoot1 or cannot be compared"
+            );
+        }
+        let coverage = report.candidate(&prep.components)?;
+        plan.as_object_mut()
+            .unwrap()
+            .insert("storage_comparison".into(), coverage);
+    }
+    Ok(plan)
 }
 
 fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
@@ -1273,7 +1319,19 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         prefix,
         entries,
         parsed_ticket.as_ref().zip(apticket_bytes.as_deref()),
+        args.include_fud,
     )?;
+    let metadata = if prefix.is_empty() {
+        metadata::load(
+            &zip,
+            &ipsw_version,
+            &ipsw_build,
+            restore_long_version.as_deref(),
+            &components,
+        )?
+    } else {
+        None
+    };
     let boot_manifest_hash = apticket_bytes.as_deref().map(sha384);
 
     // Plan EAN A/B slot selection using the recorded SFR ticket hash and optional EAN image.
@@ -1380,7 +1438,15 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
     if args.stage_isc_image.is_some() && facts.isc_identity.is_none() {
         refuse!("staging iSCPreboot requires an existing device identity");
     }
+    let selected: BTreeSet<_> = components.iter().map(|c| c.manifest_key.as_str()).collect();
+    let unselected = unique_dict(entries, "Update Manifest")?
+        .iter()
+        .filter(|(name, _)| !selected.contains(name.as_str()))
+        .map(|(name, _)| name.clone())
+        .collect();
     Ok(PreparedStage {
+        unselected,
+        metadata,
         facts,
         verdict,
         target_floor,
@@ -1434,20 +1500,28 @@ fn build_restore_version_plist(version: &str, build: &str, long_version: Option<
 
 /// Collect the exact file set destined for `iSCPreboot/SFR/proposed/`.
 fn sfr_proposed_files(prep: &PreparedStage) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut out = vec![
-        (
-            "SystemVersion.plist".into(),
-            build_system_version_plist(&prep.ipsw_version, &prep.ipsw_build),
-        ),
-        (
-            "RestoreVersion.plist".into(),
-            build_restore_version_plist(
-                &prep.ipsw_version,
-                &prep.ipsw_build,
-                prep.restore_long_version.as_deref(),
+    let mut out: Vec<(String, Vec<u8>)> = if let Some(metadata) = &prep.metadata {
+        metadata
+            .files
+            .iter()
+            .map(|(name, bytes)| ((*name).into(), bytes.clone()))
+            .collect()
+    } else {
+        vec![
+            (
+                "SystemVersion.plist".into(),
+                build_system_version_plist(&prep.ipsw_version, &prep.ipsw_build),
             ),
-        ),
-    ];
+            (
+                "RestoreVersion.plist".into(),
+                build_restore_version_plist(
+                    &prep.ipsw_version,
+                    &prep.ipsw_build,
+                    prep.restore_long_version.as_deref(),
+                ),
+            ),
+        ]
+    };
     let Some(ticket) = &prep.apticket_bytes else {
         refuse!("an SFR fixture requires a checked ticket");
     };
@@ -1802,6 +1876,26 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
     root.insert("schema_version".into(), JsonValue::Int(1));
     root.insert("live_commit_ready".into(), JsonValue::Bool(false));
     root.insert("action".into(), JsonValue::Str("stage".into()));
+    root.insert(
+        "unselected_manifest_keys".into(),
+        JsonValue::Array(
+            prep.unselected
+                .iter()
+                .cloned()
+                .map(JsonValue::Str)
+                .collect(),
+        ),
+    );
+    root.insert(
+        "ipsw_metadata".into(),
+        JsonValue::Bool(prep.metadata.is_some()),
+    );
+    if let Some(metadata) = &prep.metadata {
+        root.insert(
+            "declared_boot_paths".into(),
+            JsonValue::Object(metadata.paths.clone()),
+        );
+    }
     root.insert(
         "verdict".into(),
         JsonValue::Str(prep.verdict.label().into()),

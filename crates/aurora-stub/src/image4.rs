@@ -290,6 +290,44 @@ pub struct Img4<'a> {
 }
 
 impl<'a> Img4<'a> {
+    /// Consume one DER-delimited IMG4 from a concatenated firmware stream.
+    /// The NOR copy includes an explicit restore record. Validate only
+    /// its shape, never export or re-use the value for another build.
+    pub fn split_firmware(input: &'a [u8], nor: bool) -> Result<(Self, &'a [u8]), Error> {
+        let (item, rest) = next(input)?;
+        let fields = tagged_sequence(item.raw, b"IMG4")?;
+        if nor {
+            let [_, _, _, restore] = fields.as_slice() else {
+                return Err(malformed("NOR IMG4 requires one restore record"));
+            };
+            if restore.class != CONTEXT || !restore.constructed || restore.tag != 1 {
+                return Err(malformed("invalid IM4R wrapper"));
+            }
+            let parts = tagged_sequence(restore.value, b"IM4R")?;
+            let [_, set] = parts.as_slice() else {
+                return Err(malformed("invalid IM4R fields"));
+            };
+            if set.class != UNIVERSAL || !set.constructed || set.tag != SET {
+                return Err(malformed("invalid IM4R set"));
+            }
+            let entry = whole(set.value)?;
+            let (name, value) = private_entry(&entry)?;
+            let value = value?;
+            if entry.tag != u64::from(u32::from_be_bytes(*b"BNCN"))
+                || name != "BNCN"
+                || value.class != UNIVERSAL
+                || value.constructed
+                || value.tag != OCTET_STRING
+                || value.value.len() != 8
+            {
+                return Err(malformed("unsupported IM4R property"));
+            }
+        } else if fields.len() != 3 {
+            return Err(malformed("unexpected EAN IMG4 fields"));
+        }
+        Ok((Self::parse(item.raw)?, rest))
+    }
+
     pub fn parse(input: &'a [u8]) -> Result<Self, Error> {
         let items = tagged_sequence(input, b"IMG4")?;
         let [_, im4p, manifest, ..] = items.as_slice() else {
@@ -538,6 +576,19 @@ pub(crate) mod tests {
             tlv(&[0x02], &[0]),
             set(&[manb]),
             tlv(&[0x04], b"signature"),
+        ])
+    }
+
+    pub fn nor_img4(im4p: &[u8], im4m: &[u8], property_bytes: &[u8]) -> Vec<u8> {
+        let restore = seq(&[
+            ia5s(b"IM4R"),
+            set(&[property(b"BNCN", octets(property_bytes))]),
+        ]);
+        seq(&[
+            ia5s(b"IMG4"),
+            im4p.to_vec(),
+            tlv(&[0xa0], im4m),
+            tlv(&[0xa1], &restore),
         ])
     }
 

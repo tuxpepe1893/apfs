@@ -40,6 +40,7 @@ if ! sysfw-tests "${filters[@]}" --test-threads=1 >results 2>&1; then
 fi
 grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' results
 grep -q '^test sysfw::tests::' results
+grep -q '^test sysfw::nor::tests::' results
 grep -q '^test sysfw_stage::tests::' results
 for filter in "${filters[@]}"; do grep -q "^test .*$filter" results; done
 
@@ -109,6 +110,8 @@ for path in /fixtures/*.adt; do
         status --adt "$path"
 done
 snapshot=(--fixture-root /snapshot --adt /fixtures/synthetic-nor.adt)
+check_json 2 '.action == "error" and (.error | contains("--inspect-nor"))' \
+    status --fixture-root /snapshot --inspect-nor --isc /fixtures/j313.adt --disk /fixtures/j313.adt
 check_json 3 '.soc == "t8103" and .board == "j313" and .verdict == "below" and
     .installed == "27.2" and .boot_region_bytes == 6291456 and .nor_writable == false' \
     status "${snapshot[@]}" --target 27.3.1
@@ -135,6 +138,8 @@ check_json 0 '.reused == true and .manifest_checked == true and .payload_digests
     .sha256_pin_matched == true and .apple_signature_verified == false and
     .installation_authorized == false' "${download[@]}" --current 27.2.1 --sha256 "$pin"
 [[ $(jq -r .path result.json) == "$ipsw" && $(jq -r .sha256 result.json) == "$pin" ]]
+check_json 0 '.reused == true and .payload_digests_checked == 3' \
+    "${download[@]}" --include-fud --current 27.2.1 --sha256 "$pin"
 check_json 1 '.action == "error" and (.error | contains("SHA-256"))' \
     "${download[@]}" --current 27.2.1 --sha256 "$wrong_pin"
 check_json 1 '.action == "error" and (.error | contains("strictly newer"))' \
@@ -144,6 +149,9 @@ candidate=(upgrade --dry-run --offline --ipsw "$ipsw" "${snapshot[@]}" --target 
 check_json 6 '.hardware_writes == false and .candidate.published == false and
     .candidate.ipsw_build == "26C91" and .candidate.device_class == "j313ap" and
     (.candidate.components | length == 2) and .live_commit_ready == false' "${candidate[@]}" --build 26C91
+check_json 6 '.hardware_writes == false and .candidate.unselected_manifest_keys == [] and
+    (.candidate.components | length == 3) and
+    any(.candidate.components[]; .key == "ANE" and .role == "fud-im4p")' "${candidate[@]}" --include-fud
 check_json 1 '.action == "error" and (.error | contains("requested release"))' "${candidate[@]}" --build 26C92
 
 stage=(stage --offline --ipsw "$ipsw" --device-class j313ap "${device[@]}" --adt /fixtures/j313.adt)
@@ -152,12 +160,20 @@ check_json 2 '.action == "error" and .exit_code == 2' "${stage[@]}" --dry-run --
 bundle=/tmp/rehearsal
 check_json 4 '.published == true and .live_commit_ready == false and
     .installation_authorized == false and (.components | length == 2) and
+    .unselected_manifest_keys == ["ANE"] and
     all(.components[]; .manifest_digest_ok == true and .ticket_digest_ok == false)' \
     "${stage[@]}" --output "$bundle"
 check_json 0 '.artifacts_verified == true and .plan.ipsw_build == "26C91"' \
     verify --bundle "$bundle" --target 27.3.1 --build 26C91
 check_json 0 '.artifacts_verified == true and .plan.device_class == "j313ap"' history --bundle "$bundle"
 check_json 0 '.artifacts_verified == true and .recovery_performed == false' recover --bundle "$bundle"
+
+check_json 4 '.published == true and (.components | length == 3)' \
+    "${stage[@]}" --include-fud --output /tmp/expanded
+check_json 0 '.artifacts_verified == true and (.plan.artifacts | length == 3)' \
+    verify --bundle /tmp/expanded
+cat /tmp/expanded/payloads/SEP.im4p >/tmp/expanded/payloads/ANE.im4p
+check_json 1 '.action == "error" and (.error | contains("checksum mismatch"))' verify --bundle /tmp/expanded
 
 # A same-size substitution must fail checksum validation. Recovery advice
 # leaves the damaged copy intact for inspection.

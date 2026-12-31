@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+use super::*;
+use crate::image4::tests::{boolean, im4m, im4p, im4p_with_desc, img4, int_u64, nor_img4};
+use crate::sysfw::{AdtStorage, IfwHeader, NorFirmware};
+
+fn sample() -> (Facts, Vec<u8>) {
+    let mut facts = Facts {
+        chosen_iboot1: Some("mBoot-20200.4.1".into()),
+        identity: Some((0x26, 0x8103)),
+        adt_storage: Some(AdtStorage {
+            device_class: Some("j313ap".into()),
+            nor_firmware: Some(NorFirmware {
+                regions: 3,
+                bytes: END as u64,
+                has_syscfg: true,
+                has_anvram: true,
+            }),
+            nor_regions: vec![
+                NorRegion {
+                    start: 0,
+                    size: DIRECTORY as u32,
+                },
+                NorRegion {
+                    start: DIRECTORY as u32,
+                    size: SLOT as u32,
+                },
+                NorRegion {
+                    start: (DIRECTORY + SLOT) as u32,
+                    size: SLOT as u32,
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut data = vec![0; END];
+    data[..DIRECTORY].fill(0xff);
+    for i in 0..2 {
+        let start = DIRECTORY + i * SLOT;
+        let page = &mut data[i * PAGE..][..PAGE];
+        page[..8].copy_from_slice(b"HUFA\x01\0\0\0");
+        page[8..12].copy_from_slice(&(10 - i as u32).to_le_bytes());
+        page[12..16].copy_from_slice(&(start as u32).to_le_bytes());
+        page[32..64].fill(0x42);
+        let boot = im4p_with_desc(
+            b"illb",
+            format!("mBoot-20200.{}.1", 4 - i).as_bytes(),
+            b"boot",
+        );
+        let storage = im4p(b"ansf", b"storage");
+        let ticket = im4m(
+            &[
+                (b"ECID", int_u64(123)),
+                (b"BORD", int_u64(38)),
+                (b"CHIP", int_u64(0x8103)),
+                (b"SDOM", int_u64(1)),
+                (b"CPRO", boolean(true)),
+                (b"CSEC", boolean(true)),
+            ],
+            &[(b"illb", sha384(&boot)), (b"ansf", sha384(&storage))],
+        );
+        let digest = sha384(&ticket);
+        if i == 0 {
+            facts.isc_identity = Some(crate::tss::identity_from_apticket(&ticket).unwrap());
+            facts.sfr_ticket_sha384 = Some(digest);
+        }
+        facts.ifw_headers.push(IfwHeader {
+            key: format!("ifw{}", 1 + i),
+            generation: 50 - i as u32,
+            matches_sfr: i == 0,
+            ticket_digest: digest,
+        });
+        let objects = [
+            nor_img4(&boot, &ticket, &[0; 8]),
+            nor_img4(&storage, &ticket, &[0; 8]),
+        ]
+        .concat();
+        data[start..start + objects.len()].copy_from_slice(&objects);
+    }
+    (facts, data)
+}
+
+#[test]
+fn correlates_tickets_without_selecting_by_index_or_generation() {
+    let (mut f, mut data) = sample();
+    layout(&f).unwrap();
+    f.ifw_headers.reverse();
+    let (a, b) = data.split_at_mut(PAGE);
+    a.swap_with_slice(&mut b[..PAGE]);
+    let r = Report {
+        records: decode(&data, &f).unwrap(),
+        ean: BTreeMap::new(),
+    };
+    assert_eq!(r.records[1].ean_key, "ifw1");
+    assert_eq!(r.records[1].generation, 10);
+    assert!(r.records[1].matches_sfr);
+    assert_eq!(r.json().get("active_slot"), Some(&J::Null));
+    assert!(!r.json().to_pretty_string().contains("ECID"));
+}
+
+#[test]
+fn refuses_changed_geometry_or_incomplete_associations() {
+    let (f, data) = sample();
+    let mut bad = f.clone();
+    bad.adt_storage.as_mut().unwrap().nor_regions[2].start += 1;
+    assert!(layout(&bad).is_err());
+    bad = f.clone();
+    bad.ifw_headers[1].ticket_digest = bad.ifw_headers[0].ticket_digest;
+    assert!(decode(&data, &bad).is_err());
+    bad = f.clone();
+    bad.isc_identity.as_mut().unwrap().ecid += 1;
+    assert!(decode(&data, &bad).is_err());
+    bad = f.clone();
+    bad.chosen_iboot1 = Some("mBoot-1.2.3".into());
+    assert!(decode(&data, &bad).is_err());
+    bad = f;
+    bad.sfr_proposed_present = true;
+    assert!(layout(&bad).is_err());
+}
+
+#[test]
+fn rejects_torn_headers_corrupt_objects_and_trailing_data() {
+    let (f, mut data) = sample();
+    for pos in [
+        0,
+        4,
+        12,
+        16,
+        PAGE,
+        2 * PAGE,
+        DIRECTORY,
+        DIRECTORY + SLOT,
+        END - 1,
+    ] {
+        data[pos] ^= 1;
+        assert!(decode(&data, &f).is_err(), "offset {pos}");
+        data[pos] ^= 1;
+    }
+    for length in [0, 1, PAGE, DIRECTORY, END - 1] {
+        assert!(decode(&data[..length], &f).is_err())
+    }
+    let at = data.windows(7).position(|s| s == b"storage").unwrap();
+    data[at] ^= 1;
+    assert!(decode(&data, &f).is_err());
+    data[at] ^= 1;
+    data[PAGE + 12..PAGE + 16].copy_from_slice(&(DIRECTORY as u32).to_le_bytes());
+    assert!(decode(&data, &f).is_err());
+}
+
+#[test]
+fn distinguishes_restore_fields_from_plain_firmware() {
+    let inner = im4p(b"illb", b"payload");
+    let ticket = im4m(&[], &[]);
+    let plain = img4(&inner, &ticket);
+    assert!(Img4::split_firmware(&plain, true).is_err());
+    let nor = nor_img4(&inner, &ticket, &[0; 8]);
+    assert!(Img4::split_firmware(&nor, false).is_err());
+    for len in [0, 7, 9] {
+        assert!(Img4::split_firmware(&nor_img4(&inner, &ticket, &vec![0; len]), true).is_err());
+    }
+}
+
+#[test]
+fn checks_inner_bundle_ticket_digests_duplicates_and_padding() {
+    let p = im4p(b"dcpf", b"test display");
+    let t = im4m(&[], &[(b"dcpf", sha384(&p))]);
+    let d = sha384(&t);
+    let obj = img4(&p, &t);
+    let mut good = stage::build_ean_inner_bundle(9, &d, &[&obj]).unwrap();
+    assert_eq!(decode_ean(&good, &d).unwrap(), ["dcpf"]);
+    assert!(decode_ean(&good, &[0; 48]).is_err());
+    *good.last_mut().unwrap() = 1;
+    assert!(decode_ean(&good, &d).is_err());
+    let twice = stage::build_ean_inner_bundle(9, &d, &[&obj, &obj]).unwrap();
+    assert!(decode_ean(&twice, &d).is_err());
+    let altered = img4(&im4p(b"dcpf", b"different"), &t);
+    let changed = stage::build_ean_inner_bundle(9, &d, &[&altered]).unwrap();
+    assert!(decode_ean(&changed, &d).is_err());
+}
+
+#[test]
+fn checks_payloads_against_one_observed_extent() {
+    use stage::ComponentRole::*;
+    let (f, data) = sample();
+    let mut report = Report {
+        records: decode(&data, &f).unwrap(),
+        ean: BTreeMap::new(),
+    };
+    report.ean.insert("ifw1".into(), vec!["dcpf".into()]);
+    report.ean.insert("nefw".into(), vec!["aupr".into()]);
+    let component = |tag: &[u8; 4], role| stage::VerifiedComponent {
+        manifest_key: String::new(),
+        role,
+        archive_path: String::new(),
+        tag: Some(*tag),
+        raw_bytes: vec![0; 100],
+        stitched_img4: None,
+        sha384_hex: String::new(),
+        manifest_digest_checked: true,
+        ticket_digest_checked: false,
+    };
+    let mut candidate = vec![
+        component(b"illb", PrimaryBoot),
+        component(b"ansf", PrimaryBoot),
+        component(b"sepi", SepFirmware),
+        component(b"aupr", EanNonEssential),
+        component(b"dcpf", EanFirmware),
+        component(b"ibot", PrimaryBoot),
+    ];
+    let j = report.candidate(&candidate).unwrap();
+    assert_eq!(j.get("nor_raw_bytes"), Some(&J::Int(200)));
+    assert_eq!(
+        j.get("unmapped_tags"),
+        Some(&J::Array(vec![J::Str("ibot".into())]))
+    );
+    assert!(report.candidate(&candidate[1..]).is_err());
+    candidate[0].raw_bytes.resize(SLOT - 100, 0);
+    assert!(report.candidate(&candidate).is_err());
+}

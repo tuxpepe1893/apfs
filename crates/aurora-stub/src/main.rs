@@ -181,6 +181,10 @@ commands:
                                download also needs a complete, verified cache entry
   sysfw upgrade     report readiness only. Live installation is disabled (exit 6)
       --dry-run --ipsw <file>  check local payloads against this Mac's --isc
+      --include-fud            also check Update IM4Ps marked IsFUDFirmware
+                               (download, upgrade --dry-run and stage)
+      --inspect-nor            cross-check live SPI NOR, SFR and EAN read only
+                               (also available for status and verify)
       --target <v> --build <b> require this exact release for the candidate
   sysfw verify      check --target <version> --build <build> against SFR and boot
                     evidence, or recheck a rehearsal with --bundle <directory>
@@ -420,6 +424,8 @@ struct Args {
     stage_isc_image: Option<PathBuf>,
     stage_ean_image: Option<PathBuf>,
     swap_ean: bool,
+    inspect_nor: bool,
+    include_fud: bool,
     // upgrade-stub options
     upgrade_status: bool,
     upgrade_rollback: bool,
@@ -725,6 +731,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--defer"
                 | "--clear-defer"
                 | "--allow-same-version"
+                | "--include-fud"
+                | "--inspect-nor"
                 | "--swap-ean"
         ) {
             if inline.is_some() {
@@ -872,6 +880,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--allow-same-version" => {
                     if std::mem::replace(&mut a.allow_same_version, true) {
                         return Err(usage("--allow-same-version given twice".into()));
+                    }
+                    continue;
+                }
+                "--include-fud" => {
+                    if std::mem::replace(&mut a.include_fud, true) {
+                        return Err(usage("--include-fud given twice".into()));
+                    }
+                    continue;
+                }
+                "--inspect-nor" => {
+                    if std::mem::replace(&mut a.inspect_nor, true) {
+                        return Err(usage("--inspect-nor given twice".into()));
                     }
                     continue;
                 }
@@ -2272,6 +2292,45 @@ mod tests {
 
         // Reject --firmware on unrelated commands.
         assert!(parse_args(&["inspect", "--device=/tmp/stub.img", "--firmware=27.2"]).is_err());
+    }
+
+    #[test]
+    fn sysfw_nor_requires_explicit_live_read_only_inputs() {
+        for action in ["upgrade", "status", "verify"] {
+            let a = parse_args(&["sysfw", action, "--inspect-nor"]).unwrap();
+            assert!(sysfw_cli::run(a).is_err());
+            assert!(parse_args(&["sysfw", action, "--inspect-nor", "--inspect-nor"]).is_err());
+        }
+        for action in ["stage", "check", "recover", "download", "plan"] {
+            assert!(parse_args(&["sysfw", action, "--inspect-nor"]).is_err());
+        }
+        for flag in [
+            "--commit",
+            "--fixture-root=/fixture",
+            "--adt=/example",
+            "--ean=/example",
+        ] {
+            let a = parse_args(&[
+                "sysfw",
+                "upgrade",
+                "--inspect-nor",
+                "--dry-run",
+                "--isc=/isc",
+                "--disk=/disk",
+                flag,
+            ])
+            .unwrap();
+            assert!(sysfw_cli::run(a).is_err());
+        }
+        let a = parse_args(&[
+            "sysfw",
+            "upgrade",
+            "--inspect-nor",
+            "--isc=/isc",
+            "--disk=/disk",
+        ])
+        .unwrap();
+        assert!(sysfw_cli::run(a).is_err());
     }
 
     #[test]

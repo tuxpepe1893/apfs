@@ -766,7 +766,7 @@ pub fn personalize_ticket(
     Ok(ticket)
 }
 
-fn clean_boot_rel_path(raw: &str) -> Result<String> {
+pub(crate) fn clean_boot_rel_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_start_matches("./");
     if trimmed.is_empty()
         || trimmed.starts_with('/')

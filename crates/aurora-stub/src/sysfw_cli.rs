@@ -26,6 +26,7 @@ type Object = BTreeMap<String, J>;
 pub fn options(action: &str) -> &'static [&'static str] {
     match action {
         "status" => &[
+            "--inspect-nor",
             "--json",
             "--target",
             "--disk",
@@ -45,6 +46,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--offline",
         ],
         "stage" => &[
+            "--include-fud",
             "--json",
             "--current",
             "--target",
@@ -87,6 +89,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--fixture-root",
         ],
         "download" => &[
+            "--include-fud",
             "--json",
             "--catalog",
             "--product",
@@ -101,6 +104,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--sha256",
         ],
         "verify" => &[
+            "--inspect-nor",
             "--json",
             "--target",
             "--build",
@@ -114,6 +118,8 @@ pub fn options(action: &str) -> &'static [&'static str] {
         "history" => &["--json", "--bundle"],
         "recover" => &["--json", "--bundle"],
         "upgrade" => &[
+            "--include-fud",
+            "--inspect-nor",
             "--json",
             "--ipsw",
             "--build",
@@ -337,6 +343,7 @@ fn validate_download(
     release: &Release,
     pair: (u64, u64),
     facts: &Facts,
+    include_fud: bool,
 ) -> Result<usize> {
     let location = path
         .to_str()
@@ -357,7 +364,7 @@ fn validate_download(
     {
         refuse!("cached restore manifest disagrees with the selected Apple release");
     }
-    stage::check_download_payloads(&archive, &manifest, pair, facts)
+    stage::check_download_payloads(&archive, &manifest, pair, facts, include_fud)
 }
 
 fn discovery(action: &str, a: &Args) -> Result<u8> {
@@ -470,7 +477,7 @@ fn discovery(action: &str, a: &Args) -> Result<u8> {
                 a.sha256.as_deref(),
                 a.offline,
                 |path| {
-                    checked = validate_download(path, r, pair.unwrap(), &f)?;
+                    checked = validate_download(path, r, pair.unwrap(), &f, a.include_fud)?;
                     Ok(())
                 },
             )?;
@@ -553,6 +560,7 @@ fn rehearsal(a: Args) -> Result<u8> {
         stage_isc_image: a.stage_isc_image,
         stage_ean_image: a.stage_ean_image,
         swap_ean: a.swap_ean,
+        include_fud: a.include_fud,
     };
     stage::run_report(&args, a.json).map(Verdict::code)
 }
@@ -671,6 +679,19 @@ pub fn run(a: Args) -> Result<u8> {
         "stage" => return rehearsal(a),
         _ => (),
     }
+    if a.inspect_nor
+        && (a.bundle.is_some()
+            || a.isc.is_none()
+            || a.disk.is_none()
+            || a.adt.is_some()
+            || a.ean.is_some()
+            || a.fixture_root.is_some()
+            || (action == "upgrade" && a.mode != Some(Mode::DryRun)))
+    {
+        return Err(usage(
+            "--inspect-nor requires live --isc and --disk, and --dry-run for upgrade",
+        ));
+    }
     if let Some(path) = &a.bundle {
         return inspect_bundle(&a, action, path);
     }
@@ -695,6 +716,11 @@ pub fn run(a: Args) -> Result<u8> {
         None
     };
     if action == "upgrade" {
+        if a.include_fud && a.ipsw.is_none() {
+            return Err(usage(
+                "--include-fud needs --dry-run and --ipsw for upgrade",
+            ));
+        }
         if a.ipsw.is_some() && a.mode != Some(Mode::DryRun) {
             return Err(usage("checking an upgrade candidate requires --dry-run"));
         }
@@ -709,6 +735,15 @@ pub fn run(a: Args) -> Result<u8> {
         }
     }
     let (inputs, f) = facts(&a, false)?;
+    let nor = if a.inspect_nor {
+        if inputs != Inputs::Host {
+            refuse!("--inspect-nor cannot mix live firmware with offline inputs");
+        }
+        f.require_complete_inputs()?;
+        Some(sysfw::nor::inspect(&f, a.isc.as_deref().unwrap())?)
+    } else {
+        None
+    };
     let mut health = match inputs {
         Inputs::Snapshot(root) => sysfw_health::assess_offline_at(&f, wanted, root),
         _ => sysfw_health::assess(&f, wanted, inputs == Inputs::Host),
@@ -728,6 +763,12 @@ pub fn run(a: Args) -> Result<u8> {
     let mut root = base(action);
     inventory(&mut root, &f, target, verdict);
     root.insert("health".into(), health.json());
+    if let Some(report) = &nor {
+        root.insert("nor_inspection".into(), report.json());
+        if !a.json {
+            report.print();
+        }
+    }
     root.insert("os_stub".into(), os_handoff(&f)?);
     if !a.json {
         sysfw::print_status(&f, target);
@@ -767,8 +808,14 @@ pub fn run(a: Args) -> Result<u8> {
                     "checking a candidate on this Mac requires --isc with its current SFR ticket"
                 );
             }
-            let candidate =
-                stage::preview_upgrade(&f, path, a.target.as_deref(), a.build.as_deref())?;
+            let candidate = stage::preview_upgrade(
+                &f,
+                path,
+                a.target.as_deref(),
+                a.build.as_deref(),
+                nor.as_ref(),
+                a.include_fud,
+            )?;
             if !a.json {
                 println!(
                     "Checked {} payload digests for {} ({}) on {}",
@@ -779,6 +826,14 @@ pub fn run(a: Args) -> Result<u8> {
                     candidate.str_field("ipsw_version").unwrap_or("?"),
                     candidate.str_field("ipsw_build").unwrap_or("?"),
                     candidate.str_field("device_class").unwrap_or("?")
+                );
+            }
+            if !a.json
+                && let Some(comparison) = candidate.get("storage_comparison")
+            {
+                println!(
+                    "  Installed layout comparison\n{}",
+                    comparison.to_pretty_string()
                 );
             }
             root.insert("candidate".into(), candidate);

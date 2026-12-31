@@ -11,6 +11,79 @@ The OS firmware used by a boot stub, Aura Stage 1 and Linux packages have
 separate update paths. [Upgrading a stub](upgrade-stub.md) requires adequate
 system firmware and its own hardware qualification.
 
+## Single-machine checks on an M1 MacBook Air
+
+On a J313AP running Linux, the [hardware preflight](../harness/hw/sysfw-preflight.sh)
+checks the installed firmware, downloads a specific UniversalMac IPSW, compares
+the Update identity against the installed payloads, stages unpersonalized
+files and verifies their receipts. It uses no second computer or macOS.
+**It stops before authorization, physical writes or activation.** The expected
+final exit code is 6. Inspect the output directory even on failure.
+
+Identify the iBoot System Container and whole internal disk with
+`lsblk -o NAME,SIZE,PARTLABEL`. Run as an ordinary user with Bash, jq,
+util-linux, curl, OpenSSL and noninteractive sudo for the two read-only
+hardware checks. Use a trusted build. Choose a private cache and a new output
+directory on a filesystem with space for the full image.
+
+```sh
+cargo build --locked --release -p aurora-stub
+harness/hw/sysfw-preflight.sh target/release/aurora-stub "$ISC" "$DISK" \
+    27.3.1 26C91 "$HOME/.cache/aurora-stub/ipsw" ./j313-preflight
+```
+
+Reusing the cache rechecks the image. Use a new output directory for each
+attempt. The reports in `before.json` and `preview.json` must agree on
+installed SFR, NOR and IFW evidence. The script also compares the selected
+build and components with the independently reopened bundle. A successful
+rehearsal can still report inadequate power or incomplete SEP diagnostics.
+
+For the installed firmware alone, run
+
+```sh
+sudo aurora-stub sysfw status --isc "$ISC" --disk "$DISK" --inspect-nor --json
+```
+
+`--inspect-nor` also works with `verify` and `upgrade --dry-run`. It requires
+live block devices. It rejects saved trees, image inputs and unknown layouts.
+Ordinary inventory does not read SPI flash. The additional check validates
+the read-only MTD character alias against sysfs and requires the observed
+J313 firmware geometry in the Apple device tree. It reads only the 128 KiB
+directory and two 2 MiB firmware regions. The rest of the 7 MiB Linux
+partition includes unrelated data and is excluded.
+
+Each observed HUFA v1 record refers to one region containing two IMG4
+objects, `illb` and `ansf`. Both include a restore record (IM4R) in addition
+to the ticket. The reader checks its structure without exporting the value.
+It checks the payload digests against the embedded ticket, matches the
+ticket to a unique IFW record, checks the SFR-matching boot version against
+iBoot1 and verifies the SFR SEP digest. It also checks the payload CRCs,
+ticket bindings and byte-for-byte reconstruction of both IFW bundles and
+NEFW. NOR and EAN generations can differ. Neither a matching ticket nor a
+larger generation proves physical selection. The header integrity field,
+Apple signature, freshness and fallback boot remain unverified.
+
+The hardware script enables `--include-fud` for download, upgrade preview and
+staging. This adds non-restore IM4Ps under `Firmware/` marked
+`IsFUDFirmware`. These can include GPU, display, input and other coprocessor
+firmware. An Update identity can reference the same ZIP member with
+different effective tags. Each selected object must match its own manifest
+digest after applying that tag. Inspect `unselected_manifest_keys` for the
+remainder, which can include OS images, restore-only items, FTAB containers
+and other peripheral formats. The list is not a count of pending updates.
+
+The candidate comparison reports only observed destinations. On J313 the
+27.3.1 Update staging plan also groups DeviceTree, iBoot and iBootData as
+primary firmware. These three tags and additional FUD objects are absent from
+the inspected NOR pair. They stay in the rehearsal and appear under
+`unmapped_tags`. The separate
+`declared_boot_paths` field lists relative paths from the IPSW's
+`bless2.BootObjects` dictionary. A path is not evidence of an installed
+object or a request to write it. The space comparison
+uses one region and excludes ticket and restore overhead. A positive margin
+does not establish personalized fit. The existing offline `nor/*.img4`
+artifacts lack fresh restore records and cannot be flashed.
+
 ## Inventory and release selection
 
 Set `ISC` to the Mac's iSCPreboot partition and `DISK` to its entire internal
@@ -138,6 +211,13 @@ a restore IPSW or an SFR OTA with a single manifest at the expected location.
   also match a ticket digest. The reader checks identity fields and the
   resulting IMG4 structure. It does **not** validate Apple's signature chain,
   obtain fresh device nonces or establish installation authorization.
+* For restore images with release metadata, staging checks the two version
+  plists against the selected identity and preserves their original bytes
+  along with `usr/standalone/bootcaches.plist`. All three must be present
+  together. Unpersonalized output keeps them in `metadata/`. A personalized
+  fixture includes them in `sfr-proposed/`. Reduced fixtures without these
+  files and SFR OTA rehearsals retain synthetic version files where needed.
+  Check `ipsw_metadata` in the receipt to distinguish these cases.
 * An explicit `--output` must be a new directory under an existing parent.
   A private sibling holds the working copies. Files are synchronized and
   checked against `stage-plan.json` before the final rename.

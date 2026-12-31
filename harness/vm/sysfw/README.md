@@ -24,10 +24,12 @@ and exit codes of all ten `sysfw` actions.
 - A boot snapshot can identify a newer release and show a macOS update plan.
   Matching iBoot alone leaves the exact build unknown. Conflicting iBoot
   evidence must produce an inconsistent verdict. Live upgrade stays disabled.
-- The harness generates an unsigned ZIP with a J313 Update manifest and two
+- The harness generates an unsigned ZIP with a J313 Update manifest and three
   inert IM4P test payloads. A saved catalog points at this private cache
   entry. Offline download must check the catalog checksum, SHA-256 pin and
-  both SHA-384 component digests. A wrong pin or same-version request fails.
+  two core SHA-384 component digests. With `--include-fud` it must check
+  the additional ANE payload. A wrong pin or same-version request fails.
+  Live NOR inspection rejects fixture inputs.
 - A dry run with an output path must fail without creating the path.
   A separate rehearsal creates a bundle, checks its history and inspects
   recovery advice. Replacing a payload with different bytes of equal length

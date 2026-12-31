@@ -24,6 +24,7 @@ use crate::stub;
 
 #[cfg(target_os = "linux")]
 mod phram;
+pub(super) mod nor;
 
 /// The macOS release every fleet stub is pinned to; the default `--target`.
 /// A version policy, not a hardware gate: any Mac below it gets the same plan.
@@ -154,6 +155,7 @@ pub struct IfwHeader {
     pub key: String,
     pub generation: u32,
     pub matches_sfr: bool,
+    pub(super) ticket_digest: [u8; 48],
 }
 
 /// A release record: `ProductVersion` and `ProductBuildVersion`.
@@ -476,7 +478,7 @@ impl Facts {
 }
 
 /// `a` is an older iBoot than `b` (missing components count as zero).
-fn iboot_lt(a: &[u32], b: &[u32]) -> bool {
+pub(super) fn iboot_lt(a: &[u32], b: &[u32]) -> bool {
     for i in 0..a.len().max(b.len()) {
         let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
         if x != y {

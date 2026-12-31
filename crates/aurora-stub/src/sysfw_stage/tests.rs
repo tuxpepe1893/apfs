@@ -134,7 +134,7 @@ fn stage_checks_normalized_digest_and_requires_coverage_for_every_payload() {
     let verify = |objects: &[(&[u8; 4], [u8; 48])]| {
         let bytes = im4m(&[], objects);
         let parsed = Manifest::parse(&bytes).unwrap();
-        verify_components(&zip, "", &entries, Some((&parsed, &bytes)))
+        verify_components(&zip, "", &entries, Some((&parsed, &bytes)), false)
     };
     let missing = verify(&objects).unwrap_err().to_string();
     assert!(missing.contains("lacks DGST") && missing.contains("dcp2"));
@@ -161,14 +161,14 @@ fn stage_checks_normalized_digest_and_requires_coverage_for_every_payload() {
     let img4 = Img4::parse(display.stitched_img4.as_deref().unwrap()).unwrap();
     assert_eq!(img4.im4p.raw, dcp2.as_slice());
     assert_eq!(img4.im4m, im4m(&[], &objects).as_slice());
-    let plain = verify_components(&zip, "", &entries, None).unwrap();
+    let plain = verify_components(&zip, "", &entries, None, false).unwrap();
     assert!(plain.iter().all(|c| c.manifest_digest_checked
         && !c.ticket_digest_checked
         && c.stitched_img4.is_none()));
     assert_eq!(plain[2].raw_bytes, dcp2);
     let entry = entries.get_mut("DCP2").unwrap();
     *entry.get_mut("Digest").unwrap() = PlistValue::Data(sha384(&dcpf).to_vec());
-    assert!(verify_components(&zip, "", &entries, None).is_err());
+    assert!(verify_components(&zip, "", &entries, None, false).is_err());
     for invalid in [
         PlistValue::Bool(true),
         PlistValue::String("dcp".into()),
@@ -177,7 +177,7 @@ fn stage_checks_normalized_digest_and_requires_coverage_for_every_payload() {
         let info = entries.get_mut("DCP2").unwrap().get_mut("Info").unwrap();
         *info.get_mut("Img4PayloadType").unwrap() = invalid;
         assert!(
-            verify_components(&zip, "", &entries, None)
+            verify_components(&zip, "", &entries, None, false)
                 .unwrap_err()
                 .to_string()
                 .contains("Img4PayloadType")
@@ -202,7 +202,7 @@ fn stage_rejects_incomplete_ambiguous_and_unsafe_payloads() {
     );
     let boot = component_entry("llb", sha384(&llb));
     let secure = component_entry("sep", sha384(&sep));
-    let check = |items| verify_components(&zip, "", &PlistValue::Dict(items), None);
+    let check = |items| verify_components(&zip, "", &PlistValue::Dict(items), None, false);
     let llb_entry = ("LLB".to_string(), boot.clone());
     let sep_entry = ("SEP".to_string(), secure);
     assert!(check(vec![llb_entry.clone(), sep_entry.clone()]).is_ok());
@@ -707,6 +707,7 @@ fn nand_full_stage_bundle_isc_and_ean_swap_round_trip() {
         stage_isc_image: Some(fx.isc_path.clone()),
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
+        include_fud: false,
     };
 
     let source_ean = fs::read(&fx.ean_path).unwrap();
@@ -851,6 +852,7 @@ fn fallback_boot_targets_ifw1_instead_of_overwriting_booted_ifw2() {
         stage_isc_image: None,
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
+        include_fud: false,
     };
     let prep = prepare_stage(&args).unwrap();
     let plan = prep.ean_slot_plan.as_ref().unwrap();
@@ -889,8 +891,8 @@ fn download_and_upgrade_use_the_same_hardware_and_release_checks() {
     let zip = Archive::open(source::open(path).unwrap()).unwrap();
     let (mut manifest, _) = open_manifest(&zip).unwrap();
     let pair = facts.identity.unwrap();
-    let checked = check_download_payloads(&zip, &manifest, pair, &facts).unwrap();
-    let report = preview_upgrade(&facts, path, Some("27.3.1"), Some("26C91")).unwrap();
+    let checked = check_download_payloads(&zip, &manifest, pair, &facts, false).unwrap();
+    let report = preview_upgrade(&facts, path, Some("27.3.1"), Some("26C91"), None, false).unwrap();
     assert_eq!(
         report.get("components").unwrap().as_array().unwrap().len(),
         checked
@@ -904,16 +906,16 @@ fn download_and_upgrade_use_the_same_hardware_and_release_checks() {
     ] {
         assert_eq!(report.get(flag).unwrap().as_bool(), Some(false));
     }
-    assert!(preview_upgrade(&facts, path, Some("27.3"), None).is_err());
-    assert!(preview_upgrade(&facts, path, None, Some("26C92")).is_err());
+    assert!(preview_upgrade(&facts, path, Some("27.3"), None, None, false).is_err());
+    assert!(preview_upgrade(&facts, path, None, Some("26C92"), None, false).is_err());
     facts.sfr_proposed_present = true;
-    assert!(preview_upgrade(&facts, path, None, None).is_err());
+    assert!(preview_upgrade(&facts, path, None, None, None, false).is_err());
     facts.sfr_proposed_present = false;
     facts.soc_board.as_mut().unwrap().1 = "j314".into();
-    assert!(check_download_payloads(&zip, &manifest, pair, &facts).is_err());
+    assert!(check_download_payloads(&zip, &manifest, pair, &facts, false).is_err());
     facts.soc_board = None;
     facts.isc_identity.as_mut().unwrap().security_domain += 1;
-    assert!(check_download_payloads(&zip, &manifest, pair, &facts).is_err());
+    assert!(check_download_payloads(&zip, &manifest, pair, &facts, false).is_err());
     facts.isc_identity = None;
     // A mismatched per-identity build must not pass the cache validator.
     let PlistValue::Dict(root) = &mut manifest else {
@@ -935,7 +937,7 @@ fn download_and_upgrade_use_the_same_hardware_and_release_checks() {
     };
     info.push(("BuildNumber".into(), PlistValue::String("26C93".into())));
     assert!(
-        matches!(check_download_payloads(&zip, &manifest, pair, &facts), Err(crate::Error::Refused(msg)) if msg.contains("BuildNumber"))
+        matches!(check_download_payloads(&zip, &manifest, pair, &facts, false), Err(crate::Error::Refused(msg)) if msg.contains("BuildNumber"))
     );
     fs::remove_dir_all(dir).unwrap();
 }
@@ -961,6 +963,7 @@ fn refuses_downgrade_same_version_bad_digest_and_non_regular_files() {
         stage_isc_image: None,
         stage_ean_image: None,
         swap_ean: false,
+        include_fud: false,
     };
     // Same-version refused without --allow-same-version.
     assert!(prepare_stage(&base).is_err());
@@ -1323,6 +1326,7 @@ fn ean_stage_args(fx: &FixtureSet) -> StageArgs {
         stage_isc_image: None,
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
+        include_fud: false,
     }
 }
 
@@ -1450,4 +1454,121 @@ fn nand_snapshot_alignment_and_capacity_bounds() {
     assert!(build_nand_snapshot(&[(0, &img1)], None).is_err());
     assert!(build_nand_snapshot(&[(1, &img1), (1, &img2)], None).is_err());
     assert!(build_nand_snapshot(&[(1, &[])], None).is_err());
+}
+
+#[test]
+fn preserve_vendor_release_files_and_reject_partial_or_inconsistent_sets() {
+    let dir = tmp_dir("vendor-plists");
+    let fx = build_full_fixture(&dir, "27.2.1", "26B131", false);
+    let mut args = ean_stage_args(&fx);
+    let zip = Archive::open(source::open(&args.ipsw).unwrap()).unwrap();
+    let originals: Vec<_> = zip
+        .under("")
+        .map(|e| (e.name.clone(), zip.read(e).unwrap()))
+        .collect();
+    drop(zip);
+    let system = build_system_version_plist("27.2.1", "26B131");
+    let restore = b"<plist><dict><key>RestoreVersion</key><string>27.2.1.0.0</string><key>RestoreLongVersion</key><string>27.2.1.0.0,0</string></dict></plist>";
+    let paths = |dest: &str| {
+        format!(
+            "<plist><dict><key>bless2</key><dict><key>BootObjects</key><dict><key>iBoot</key><dict><key>DestinationPath</key><string>{dest}</string></dict></dict></dict></dict></plist>"
+        )
+    };
+    let boot = paths("./usr/standalone/firmware/iBoot.img4");
+    let rewrite = |system: &[u8], restore: &[u8], boot: Option<&str>| {
+        let mut members: Vec<_> = originals
+            .iter()
+            .map(|(key, b)| (key.as_str(), b.as_slice(), 0))
+            .collect();
+        members.push(("SystemVersion.plist", system, 0));
+        members.push(("RestoreVersion.plist", restore, 0));
+        if let Some(text) = boot {
+            members.push(("usr/standalone/bootcaches.plist", text.as_bytes(), 0));
+        }
+        fs::write(&fx.ipsw_path, build_zip(&members)).unwrap();
+    };
+    rewrite(&system, restore, None);
+    assert!(prepare_stage(&args).is_err());
+    rewrite(&system, restore, Some(&paths("../elsewhere")));
+    assert!(prepare_stage(&args).is_err());
+    rewrite(
+        &build_system_version_plist("27.2.1", "26B132"),
+        restore,
+        Some(&boot),
+    );
+    assert!(prepare_stage(&args).is_err());
+    rewrite(
+        &system,
+        &build_restore_version_plist("27.2.1", "26B131", None),
+        Some(&boot),
+    );
+    assert!(prepare_stage(&args).is_err());
+    rewrite(&system, restore, Some(&boot));
+    let out = dir.join("vendor");
+    args.output = Some(out.clone());
+    args.stage_isc_image = Some(fx.isc_path.clone());
+    run(&args).unwrap();
+    let plan = bundle::verify(&out).unwrap();
+    assert_eq!(
+        plan.get("declared_boot_paths").unwrap().str_field("ibot"),
+        Some("usr/standalone/firmware/iBoot.img4")
+    );
+    let sfr = out.join("sfr-proposed");
+    assert_eq!(fs::read(sfr.join("RestoreVersion.plist")).unwrap(), restore);
+    assert_eq!(
+        fs::read(sfr.join("bootcaches.plist")).unwrap(),
+        boot.as_bytes()
+    );
+    fs::remove_file(sfr.join("bootcaches.plist")).unwrap();
+    assert!(bundle::verify(&out).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn expanded_firmware_checks_only_update_im4ps_and_verifies_shared_path_tags() {
+    let dir = tmp_dir("expanded");
+    let llb = im4p(b"illb", b"boot");
+    let sep = im4p(b"sepi", b"sep");
+    let display = im4p(b"dcpf", b"display");
+    let alternate = im4p(b"dcp2", b"display");
+    let path = "Firmware/dcp.im4p";
+    let zip = test_archive(
+        &dir,
+        &[("llb", &llb, 0), ("sep", &sep, 0), (path, &display, 0)],
+    );
+    let fud = |path: &str, digest| {
+        let mut entry = component_entry(path, digest);
+        let PlistValue::Dict(info) = entry.get_mut("Info").unwrap() else {
+            unreachable!()
+        };
+        info.push(("IsFUDFirmware".into(), PlistValue::Bool(true)));
+        info.push(("Img4PayloadType".into(), PlistValue::String("dcp2".into())));
+        entry
+    };
+    let entries = |d| {
+        PlistValue::Dict(vec![
+            ("LLB".into(), component_entry("llb", sha384(&llb))),
+            ("SEP".into(), component_entry("sep", sha384(&sep))),
+            ("Ap,DCP2".into(), fud(path, d)),
+            (
+                "Ap,RestoreTMU".into(),
+                fud("Firmware/restore.im4p", [0; 48]),
+            ),
+            (
+                "StaticTrustCache".into(),
+                fud("Firmware/os.trustcache", [0; 48]),
+            ),
+        ])
+    };
+    let m = entries(sha384(&alternate));
+    assert_eq!(
+        verify_components(&zip, "", &m, None, false).unwrap().len(),
+        2
+    );
+    let checked = verify_components(&zip, "", &m, None, true).unwrap();
+    assert_eq!(checked.len(), 3);
+    assert_eq!(checked[2].role, ComponentRole::FirmwareUpdate);
+    assert_eq!(checked[2].raw_bytes, alternate);
+    assert!(verify_components(&zip, "", &entries(sha384(&display)), None, true).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }
