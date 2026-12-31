@@ -46,6 +46,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--offline",
         ],
         "stage" => &[
+            "--signer-sha256",
             "--include-fud",
             "--include-peripherals",
             "--json",
@@ -106,6 +107,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--sha256",
         ],
         "verify" => &[
+            "--signer-sha256",
             "--inspect-nor",
             "--ipsw",
             "--include-fud",
@@ -537,7 +539,21 @@ fn discovery(action: &str, a: &Args) -> Result<u8> {
     Ok(code)
 }
 
+fn signer_pin(a: &Args) -> Result<Option<[u8; 32]>> {
+    a.signer_sha256
+        .as_deref()
+        .map(|pin| {
+            crate::hash::parse_hex::<32>(pin)
+                .ok_or_else(|| usage("--signer-sha256 requires 64 hex digits"))
+        })
+        .transpose()
+}
+
 fn rehearsal(a: Args) -> Result<u8> {
+    let signer_sha256 = signer_pin(&a)?;
+    if signer_sha256.is_some() && a.apticket.is_none() {
+        return Err(usage("--signer-sha256 requires --apticket for stage"));
+    }
     if a.mode == Some(Mode::DryRun)
         && (a.output.is_some()
             || a.stage_isc_image.is_some()
@@ -564,6 +580,7 @@ fn rehearsal(a: Args) -> Result<u8> {
         board_id: a.board_id,
         chip_id: a.chip_id,
         apticket: a.apticket,
+        signer_sha256,
         allow_same_version: a.allow_same_version,
         output: a.output,
         stage_isc_image: a.stage_isc_image,
@@ -606,6 +623,11 @@ fn inspect_bundle(a: &Args, action: &str, path: &Path) -> Result<u8> {
         }
         Err(error) => return Err(error),
     };
+    if let Some(pin) = signer_pin(a)?
+        && plan.str_field("checked_signer_sha256") != Some(crate::hash::hex(&pin).as_str())
+    {
+        refuse!("bundle does not have a verified ticket matching --signer-sha256");
+    }
     if a.target
         .as_deref()
         .is_some_and(|v| plan.str_field("ipsw_version") != Some(v))
@@ -712,6 +734,11 @@ pub fn run(a: Args) -> Result<u8> {
     if let Some(path) = &a.bundle {
         return inspect_bundle(&a, action, path);
     }
+    if a.signer_sha256.is_some() && !a.inspect_nor {
+        return Err(usage(
+            "--signer-sha256 requires --inspect-nor or --bundle for verify",
+        ));
+    }
     if action == "recover" {
         return Err(usage(
             "recover needs an offline --bundle. Live recovery is disabled",
@@ -751,6 +778,7 @@ pub fn run(a: Args) -> Result<u8> {
             return Err(usage("--build needs a valid build and a local --ipsw"));
         }
     }
+    let pin = signer_pin(&a)?;
     let (inputs, f) = facts(&a, false)?;
     let nor = if a.inspect_nor {
         if inputs != Inputs::Host {
@@ -781,6 +809,10 @@ pub fn run(a: Args) -> Result<u8> {
     inventory(&mut root, &f, target, verdict);
     root.insert("health".into(), health.json());
     if let Some(report) = &nor {
+        if let Some(pin) = pin {
+            report.require_signer(&pin)?;
+            root.insert("signer_pin_matched".into(), J::Bool(true));
+        }
         root.insert("nor_inspection".into(), report.json());
         if !a.json {
             report.print();

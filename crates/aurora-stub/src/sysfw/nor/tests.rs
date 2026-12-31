@@ -88,6 +88,7 @@ fn correlates_tickets_without_selecting_by_index_or_generation() {
     let (a, b) = data.split_at_mut(PAGE);
     a.swap_with_slice(&mut b[..PAGE]);
     let r = Report {
+        signers: [[1; 32], [2; 32]],
         records: decode(&data, &f).unwrap(),
         ean: BTreeMap::new(),
         baseline: Baseline::default(),
@@ -184,6 +185,7 @@ fn checks_payloads_against_one_observed_extent() {
     use stage::ComponentRole::*;
     let (f, data) = sample();
     let mut report = Report {
+        signers: [[0; 32]; 2],
         records: decode(&data, &f).unwrap(),
         ean: BTreeMap::new(),
         baseline: Baseline::default(),

@@ -5,10 +5,11 @@
 //! Everything the stub's trust chain is checked by is here: a manifest names
 //! each object by its four-character tag and binds it with a SHA-384 `DGST` of
 //! the whole IM4P, and a LocalPolicy is a manifest whose `MANP` properties
-//! (`nsih`, `coih`, …) name the boot objects it allows. Only parsing; nothing
-//! here checks a signature.
+//! (`nsih`, `coih`, …) name the boot objects it allows. Signature checking is a separate explicit
+//! operation. A successful parse does not establish trust.
 
 pub(crate) mod sefw;
+pub(crate) mod signature;
 
 use std::collections::BTreeMap;
 
@@ -619,6 +620,19 @@ pub(crate) mod tests {
 
     pub fn octets(b: &[u8]) -> Vec<u8> {
         tlv(&[0x04], b)
+    }
+
+    #[test]
+    fn requires_a_single_signer_and_checks_its_pin_before_use() {
+        let fake = seq(&[int(1)]);
+        let pack = |certs:&[Vec<u8>]| seq(&[
+            ia5s(b"IM4M"), int(0), set(&[int(1)]), octets(&[0;512]), seq(certs),
+        ]);
+        let one = pack(std::slice::from_ref(&fake));
+        assert!(signature::check(&pack(&[]),None).is_err());
+        assert!(signature::check(&pack(&[fake.clone(),fake.clone()]),None).is_err());
+        assert!(matches!(signature::check(&one,Some(&[0;32])),Err(Error::Refused(msg)) if msg.contains("--signer-sha256")));
+        assert!(signature::check(&one,Some(&crate::hash::sha256(&fake))).is_err());
     }
 
     #[test]

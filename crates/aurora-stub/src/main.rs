@@ -229,6 +229,8 @@ commands:
       --board-id <hex>         offline BuildManifest ApBoardID (with --chip-id)
       --chip-id <hex>          offline BuildManifest ApChipID (with --board-id)
       --apticket <file>        pre-fetched personalized SFR IM4M (enables IMG4 stitching)
+      --signer-sha256 <hex>    verify the IM4M signature with a pinned signer
+                               certificate (DER SHA-256, Linux, also for verify)
       --allow-same-version     allow staging a same-version reapply
       --dry-run                verify inputs and print the staging plan (default)
       --output <dir>           publish a verified bundle in a new directory
@@ -413,6 +415,7 @@ struct Args {
     product: Option<String>,
     cache_dir: Option<PathBuf>,
     sha256: Option<String>,
+    signer_sha256: Option<String>,
     current: Option<String>,
     fixture_root: Option<PathBuf>,
     bundle: Option<PathBuf>,
@@ -972,6 +975,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--product" => a.product.replace(value).map(drop),
             "--cache-dir" => a.cache_dir.replace(value.into()).map(drop),
             "--sha256" => a.sha256.replace(value).map(drop),
+            "--signer-sha256" => a.signer_sha256.replace(value).map(drop),
             "--current" => a.current.replace(value).map(drop),
             "--fixture-root" => a.fixture_root.replace(value.into()).map(drop),
             "--bundle" => a.bundle.replace(value.into()).map(drop),

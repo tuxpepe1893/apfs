@@ -27,6 +27,7 @@ struct Record {
 
 pub(crate) struct Report {
     records: [Record; 2],
+    signers: [[u8; 32]; 2],
     ean: BTreeMap<String, EanObservation>,
     baseline: Baseline,
 }
@@ -48,6 +49,18 @@ struct Baseline {
 }
 
 impl Report {
+    pub(crate) fn require_signer(&self, pin: &[u8; 32]) -> Result<()> {
+        if !self
+            .records
+            .iter()
+            .zip(&self.signers)
+            .any(|(r, signer)| r.matches_sfr && signer == pin)
+        {
+            refuse!("SFR/current signing certificate does not match --signer-sha256");
+        }
+        Ok(())
+    }
+
     pub(crate) fn print(&self) {
         for record in &self.records {
             println!(
@@ -68,15 +81,22 @@ impl Report {
             "  Checked SFR SEP and {} EAN payloads against installed tickets",
             self.ean.values().map(|v| v.tags.len()).sum::<usize>()
         );
-        println!("  Physical selection and header integrity remain unknown.");
+        println!("  Verified both signatures against their embedded keys.");
+        println!("  Apple trust, physical selection and header integrity remain unknown.");
     }
 
     pub(crate) fn json(&self) -> J {
         let records = self
             .records
             .iter()
-            .map(|r| {
+            .zip(&self.signers)
+            .map(|(r, signer)| {
                 J::Object(BTreeMap::from([
+                    ("embedded_signature_checked".into(), J::Bool(true)),
+                    (
+                        "signer_certificate_sha256".into(),
+                        J::Str(crate::hash::hex(signer)),
+                    ),
                     ("generation".into(), J::Int(r.generation.into())),
                     ("offset".into(), J::Int(r.start.into())),
                     ("used_bytes".into(), J::Int(r.used as i64)),
@@ -290,9 +310,19 @@ pub(crate) fn inspect(f: &Facts, isc: &std::path::Path) -> Result<Report> {
         refuse!("NOR directory changed during read");
     }
     let records = decode(&data, f)?;
+    let mut signers = [[0; 32]; 2];
+    for (record, signer) in records.iter().zip(&mut signers) {
+        let start = record.start as usize;
+        let slot = data
+            .get(start..start + SLOT)
+            .ok_or_else(|| Error::Refused("truncated NOR slot".into()))?;
+        let (boot, _) = Img4::split_firmware(slot, true)?;
+        *signer = crate::image4::signature::check(boot.im4m, None)?;
+    }
     let baseline = check_sep(f, isc)?;
     let ean = check_ean(f)?;
     Ok(Report {
+        signers,
         records,
         ean,
         baseline,

@@ -39,6 +39,7 @@ expect() {
 expect 3 "$out/before.json" "${live[@]}" status "${inputs[@]}"
 jq -e '.health.source == "live" and .recovery_container == true and .pending == false and
     .ean_crc_valid == true and .nor_inspection.sfr_sep_digest_checked == true and
+    (.nor_inspection.records | length == 2 and all(.[]; .embedded_signature_checked == true)) and
     (.input_errors == {}) and .health.release != "fail"' "$out/before.json" >/dev/null
 board=$(jq -er '.board_id' "$out/before.json")
 chip=$(jq -er '.chip_id' "$out/before.json")

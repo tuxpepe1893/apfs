@@ -60,8 +60,16 @@ ticket to a unique IFW record, checks the SFR-matching boot version against
 iBoot1 and verifies the SFR SEP digest. It also checks the payload CRCs,
 ticket bindings and byte-for-byte reconstruction of both IFW bundles and
 NEFW. NOR and EAN generations can differ. Neither a matching ticket nor a
-larger generation proves physical selection. The header integrity field,
-Apple signature, freshness and fallback boot remain unverified.
+larger generation proves physical selection. The header integrity field, freshness and fallback boot remain unverified.
+
+The Linux inspector uses `/usr/bin/openssl` to verify the SHA-384 signature
+on the encoded IM4M body in each observed NOR slot. This checks that the
+body matches the public key in its embedded certificate. The issuer chain
+and Apple policy remain unverified. Accordingly `apple_signature_verified`
+stays false. For an independent certificate comparison, supply the expected
+SHA-256 of the DER signing certificate with `verify --inspect-nor
+--signer-sha256 HEX`. This checks the SFR-matching signer. A fingerprint
+read from the same machine only establishes continuity across checks.
 
 An optional eighth script argument names a **local IPSW for the installed
 release**. Alternatively, compare a release independently with
@@ -249,6 +257,11 @@ a restore IPSW or an SFR OTA with a single manifest at the expected location.
   also match a ticket digest. The reader checks identity fields and the
   resulting IMG4 structure. It does **not** validate Apple's signature chain,
   obtain fresh device nonces or establish installation authorization.
+  On Linux, `stage --apticket FILE --signer-sha256 HEX` additionally checks
+  the single embedded signer against the specified DER certificate pin and
+  verifies the body signature. This requires the observed J313 format.
+  Reopening a pinned bundle repeats the check. To require a particular pin,
+  also give it to `verify --bundle DIR --signer-sha256 HEX`.
 * For restore images with release metadata, staging checks the two version
   plists against the selected identity and preserves their original bytes
   along with `usr/standalone/bootcaches.plist`. All three must be present

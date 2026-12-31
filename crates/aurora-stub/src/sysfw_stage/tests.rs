@@ -707,6 +707,7 @@ fn nand_full_stage_bundle_isc_and_ean_swap_round_trip() {
         stage_isc_image: Some(fx.isc_path.clone()),
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
+        signer_sha256: None,
         selection: Selection::Core,
     };
 
@@ -852,6 +853,7 @@ fn fallback_boot_targets_ifw1_instead_of_overwriting_booted_ifw2() {
         stage_isc_image: None,
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
+        signer_sha256: None,
         selection: Selection::Core,
     };
     let prep = prepare_stage(&args).unwrap();
@@ -971,6 +973,7 @@ fn refuses_downgrade_same_version_bad_digest_and_non_regular_files() {
         stage_isc_image: None,
         stage_ean_image: None,
         swap_ean: false,
+        signer_sha256: None,
         selection: Selection::Core,
     };
     // Same-version refused without --allow-same-version.
@@ -1334,6 +1337,7 @@ fn ean_stage_args(fx: &FixtureSet) -> StageArgs {
         stage_isc_image: None,
         stage_ean_image: Some(fx.ean_path.clone()),
         swap_ean: true,
+        signer_sha256: None,
         selection: Selection::Core,
     }
 }

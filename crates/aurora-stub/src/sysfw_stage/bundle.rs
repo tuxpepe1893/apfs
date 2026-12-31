@@ -585,5 +585,24 @@ pub fn verify(root: &Path) -> Result<JsonValue> {
     if !expected.is_empty() {
         refuse!("incomplete staging directory");
     }
+    if let Some(hash) = plan.get("checked_signer_sha256") {
+        let pin = hash
+            .as_str()
+            .and_then(crate::hash::parse_hex::<32>)
+            .ok_or_else(|| Error::Refused("invalid signing certificate hash".into()))?;
+        if plan
+            .get("ticket_digests_checked")
+            .and_then(JsonValue::as_bool)
+            != Some(true)
+        {
+            refuse!("a checked signer requires a personalized rehearsal");
+        }
+        let mut ticket = Vec::new();
+        let path = root.join("sfr-proposed/apticket.der");
+        open_regular(&path, super::MAX_TICKET_BYTES)?
+            .take(super::MAX_TICKET_BYTES + 1)
+            .read_to_end(&mut ticket)?;
+        crate::image4::signature::check(&ticket, Some(&pin))?;
+    }
     Ok(plan)
 }

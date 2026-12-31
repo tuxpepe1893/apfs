@@ -167,6 +167,9 @@ check_json 4 '.published == true and .live_commit_ready == false and
     "${stage[@]}" --output "$bundle"
 check_json 0 '.artifacts_verified == true and .plan.ipsw_build == "26C91"' \
     verify --bundle "$bundle" --target 27.3.1 --build 26C91
+check_json 2 '.action == "error"' "${stage[@]}" --signer-sha256 "$wrong_pin"
+check_json 1 '.action == "error" and (.error|contains("--signer-sha256"))' \
+    verify --bundle "$bundle" --signer-sha256 "$wrong_pin"
 check_json 0 '.artifacts_verified == true and .plan.device_class == "j313ap"' history --bundle "$bundle"
 check_json 0 '.artifacts_verified == true and .recovery_performed == false' recover --bundle "$bundle"
 

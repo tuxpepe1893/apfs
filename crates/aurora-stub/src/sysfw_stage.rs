@@ -104,6 +104,7 @@ pub struct StageArgs {
     pub board_id: Option<String>,
     pub chip_id: Option<String>,
     pub apticket: Option<PathBuf>,
+    pub signer_sha256: Option<[u8; 32]>,
     pub allow_same_version: bool,
     pub output: Option<PathBuf>,
     pub stage_isc_image: Option<PathBuf>,
@@ -238,6 +239,7 @@ pub struct PreparedStage {
     pub personalized: bool,
     pub boot_manifest_hash: Option<[u8; 48]>,
     pub apticket_bytes: Option<Vec<u8>>,
+    checked_signer: Option<[u8; 32]>,
     pub components: Vec<VerifiedComponent>,
     pub ean_slot_plan: Option<EanSlotPlan>,
     pub ean_ifw_bundle: Option<Vec<u8>>,
@@ -1439,6 +1441,15 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         .as_deref()
         .map(read_stage_ticket)
         .transpose()?;
+    let checked_signer = match args.signer_sha256.as_ref() {
+        Some(pin) => {
+            let Some(bytes) = apticket_bytes.as_deref() else {
+                refuse!("a pinned signer requires --apticket")
+            };
+            Some(image4::signature::check(bytes, Some(pin))?)
+        }
+        None => None,
+    };
     let parsed_ticket = apticket_bytes
         .as_deref()
         .map(|bytes| {
@@ -1607,6 +1618,7 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         personalized: apticket_bytes.is_some(),
         boot_manifest_hash,
         apticket_bytes,
+        checked_signer,
         components,
         ean_slot_plan,
         ean_ifw_bundle,
@@ -2095,6 +2107,9 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
         "ticket_digests_checked".into(),
         JsonValue::Bool(prep.personalized),
     );
+    if let Some(hash) = prep.checked_signer {
+        root.insert("checked_signer_sha256".into(), JsonValue::Str(hex(&hash)));
+    }
     root.insert("apple_signature_verified".into(), JsonValue::Bool(false));
     root.insert("installation_authorized".into(), JsonValue::Bool(false));
     root.insert(
