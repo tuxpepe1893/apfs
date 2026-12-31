@@ -125,6 +125,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
         "history" => &["--json", "--bundle"],
         "recover" => &["--json", "--bundle"],
         "upgrade" => &[
+            "--reference-ipsw",
             "--include-fud",
             "--include-peripherals",
             "--inspect-nor",
@@ -249,6 +250,10 @@ fn inventory(root: &mut Object, f: &Facts, target: &str, verdict: Verdict) {
     root.insert(
         "sfr_fallback".into(),
         f.sfr_fallback.as_ref().map_or(J::Null, release),
+    );
+    root.insert(
+        "boot_sfr_ticket_match".into(),
+        f.boot_sfr_match().map_or(J::Null, J::Bool),
     );
     root.insert("pending".into(), J::Bool(f.has_pending_sfr_proposed()));
     root.insert("sfr_proposed".into(), strings(&f.sfr_proposed));
@@ -760,6 +765,14 @@ pub fn run(a: Args) -> Result<u8> {
         None
     };
     if action == "upgrade" {
+        if a.reference_ipsw
+            .as_ref()
+            .is_some_and(|path| path.contains("://") || !a.inspect_nor || a.ipsw.is_none())
+        {
+            return Err(usage(
+                "--reference-ipsw requires a local file, --inspect-nor, --dry-run and --ipsw",
+            ));
+        }
         if a.sysfw_selection != stage::Selection::Core && a.ipsw.is_none() {
             return Err(usage(
                 "extended firmware selection needs --dry-run and --ipsw for upgrade",
@@ -798,6 +811,36 @@ pub fn run(a: Args) -> Result<u8> {
             return Err(usage("invalid --expected-iboot"));
         }
         health.expect_iboot(expected);
+    }
+    let reference = match (a.ipsw.as_deref(), nor.as_ref(), wanted) {
+        (Some(path), Some(report), Some(request)) => Some(stage::verify_installed(
+            &f,
+            path,
+            request,
+            report,
+            a.sysfw_selection,
+        )?),
+        (_, Some(report), None) if a.reference_ipsw.is_some() => {
+            let Some(current) = f.sfr.as_ref() else {
+                refuse!("missing current SFR for the reference verification")
+            };
+            let scope = if a.sysfw_selection == stage::Selection::Core {
+                stage::Selection::Core
+            } else {
+                stage::Selection::Fud
+            };
+            Some(stage::verify_installed(
+                &f,
+                a.reference_ipsw.as_deref().unwrap(),
+                (&current.version, &current.build),
+                report,
+                scope,
+            )?)
+        }
+        _ => None,
+    };
+    if reference.is_some() {
+        health.confirm_reference();
     }
     let verdict = if action == "verify" {
         f.require_complete_inputs()?;
@@ -843,14 +886,13 @@ pub fn run(a: Args) -> Result<u8> {
             }
         }
     }
-    if action == "verify" {
-        if let (Some(path), Some(nor), Some(wanted)) = (a.ipsw.as_deref(), nor.as_ref(), wanted) {
-            let reference = stage::verify_installed(&f, path, wanted, nor, a.sysfw_selection)?;
-            if !a.json {
-                println!("  Reference comparison\n{}", reference.to_pretty_string());
-            }
-            root.insert("reference".into(), reference);
+    if let Some(reference) = reference {
+        if !a.json {
+            println!("  Reference comparison\n{}", reference.to_pretty_string());
         }
+        root.insert("reference".into(), reference);
+    }
+    if action == "verify" {
         root.insert("expected_iboot".into(), text(a.expected_iboot.as_deref()));
         if !a.json {
             println!("Exact requested release check  {verdict:?}");

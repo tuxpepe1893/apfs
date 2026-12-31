@@ -94,6 +94,9 @@ pub struct NorRegion {
 /// Boot-firmware storage facts parsed from a binary Apple Device Tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdtStorage {
+    /// The SFR ticket measured for this boot, distinct from the OS boot
+    /// manifest. Only compare it from a live tree and never export the value.
+    pub(crate) boot_sfr_hash: Option<[u8; 48]>,
     /// Optional identifiers from the Apple device tree, never a qualification.
     pub device_class: Option<String>,
     pub product: Option<String>,
@@ -356,6 +359,20 @@ impl Facts {
             .or(self.chosen_system_fw.as_deref().filter(|v| is_version(v)))
     }
 
+    pub fn boot_sfr_match(&self) -> Option<bool> {
+        if !matches!(self.adt_source, Some("sysfs" | "phram-ro"))
+            || self.adt_error.is_some()
+            || self.isc_error.is_some()
+        {
+            return None;
+        }
+        let boot = self.adt_storage.as_ref()?.boot_sfr_hash?;
+        if boot == [0; 48] {
+            return None;
+        }
+        Some(boot == self.sfr_ticket_sha384?)
+    }
+
     pub fn recorded_ifw(&self) -> Option<&IfwHeader> {
         let mut matches = self.ifw_headers.iter().filter(|h| h.matches_sfr);
         let first = matches.next()?;
@@ -367,7 +384,11 @@ impl Facts {
     }
 
     pub fn verdict(&self, target: &str) -> Verdict {
-        if self.has_pending_sfr_proposed() || self.sources_disagree() || self.chosen_conflict {
+        if self.has_pending_sfr_proposed()
+            || self.sources_disagree()
+            || self.chosen_conflict
+            || self.boot_sfr_match() == Some(false)
+        {
             return Verdict::Inconsistent;
         }
         if self.isc_error.is_some() {
@@ -399,6 +420,9 @@ impl Facts {
 
     /// A partial record may be useful for diagnostics, never for proceeding.
     pub fn require_complete_inputs(&self) -> Result<()> {
+        if self.boot_sfr_match() == Some(false) {
+            refuse!("booted SFR manifest hash disagrees with SFR/current ticket");
+        }
         if self.chosen_conflict {
             refuse!("contradictory properties in /chosen");
         }
@@ -686,6 +710,8 @@ fn walk_adt_node(
     let mut repeated_reg = false;
     let mut ns_val = None;
     let mut repeated_ns = false;
+    let mut boot_hash = None;
+    let mut repeated_boot_hash = false;
 
     for _ in 0..nprops {
         let mut hdr = [0; ADT_PROP_HDR_LEN];
@@ -749,6 +775,7 @@ fn walk_adt_node(
             "ean-storage-present" => ean_present_prop = true,
             "reg" => repeated_reg |= reg_val.replace(value).is_some(),
             "namespaces" => repeated_ns |= ns_val.replace(value).is_some(),
+            "sfr-manifest-hash" => repeated_boot_hash |= boot_hash.replace(value).is_some(),
             _ => {}
         }
     }
@@ -764,7 +791,16 @@ fn walk_adt_node(
         }
     };
 
-    if cur_path == "/defaults" {
+    if cur_path == "/chosen/secure-boot-hashes"
+        && let Some((at, len)) = boot_hash
+    {
+        if repeated_boot_hash || out.boot_sfr_hash.is_some() || len != 48 {
+            refuse!("ambiguous or invalid ADT SFR manifest hash");
+        }
+        let mut hash = [0; 48];
+        data.read(at, &mut hash)?;
+        out.boot_sfr_hash = Some(hash);
+    } else if cur_path == "/defaults" {
         out.pcie_nand_boot |= pcie_nand_prop;
         out.snap_has_combined_images |= snap_combined_prop;
         out.ean_storage_present |= ean_present_prop;
@@ -1392,6 +1428,8 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
         Verdict::Inconsistent => {
             if f.chosen_conflict {
                 println!("verdict: INCONSISTENT: conflicting firmware properties in /chosen");
+            } else if f.boot_sfr_match() == Some(false) {
+                println!("verdict: INCONSISTENT: booted SFR manifest hash disagrees with SFR/current");
             } else if f.has_pending_sfr_proposed() {
                 println!(
                     "verdict: INCONSISTENT: iSCPreboot SFR/proposed has {} pending entries; \
@@ -2621,6 +2659,45 @@ mod tests {
         let mut oob = buf.clone();
         oob[e0 + 4..e0 + 8].copy_from_slice(&(128u32 * 1024 * 1024).to_le_bytes());
         assert!(parse_ean_header(&oob).is_none());
+    }
+
+    #[test]
+    fn only_live_chosen_secure_boot_hashes_can_bind_sfr_to_this_boot() {
+        let hash = [13u8; 48];
+        let make = |props: &[(&str, &[u8])]| {
+            let secure = build_adt_node("secure-boot-hashes", props, &[]);
+            let chosen = build_adt_node("chosen", &[("boot-manifest-hash", &[55; 48])], &[secure]);
+            build_adt_node(
+                "device-tree",
+                &[("sfr-manifest-hash", &[55; 48])],
+                &[chosen],
+            )
+        };
+        let name = "sfr-manifest-hash";
+        assert!(parse_adt_storage(&make(&[(name, &hash), (name, &hash)])).is_err());
+        assert!(parse_adt_storage(&make(&[(name, &[0; 47])])).is_err());
+        assert!(
+            parse_adt_storage(&make(&[]))
+                .unwrap()
+                .boot_sfr_hash
+                .is_none()
+        );
+        let mut f = Facts {
+            adt_storage: Some(parse_adt_storage(&make(&[(name, &hash)])).unwrap()),
+            adt_source: Some("fixture"),
+            sfr_ticket_sha384: Some(hash),
+            ..Facts::default()
+        };
+        assert_eq!(f.boot_sfr_match(), None);
+        f.adt_source = Some("sysfs");
+        assert_eq!(f.boot_sfr_match(), Some(true));
+        f.adt_source = Some("phram-ro");
+        f.sfr_ticket_sha384 = Some([55; 48]);
+        assert_eq!(f.boot_sfr_match(), Some(false));
+        assert_eq!(f.verdict("27.2"), Verdict::Inconsistent);
+        assert!(f.require_complete_inputs().is_err());
+        f.adt_storage.as_mut().unwrap().boot_sfr_hash = Some([0; 48]);
+        assert_eq!(f.boot_sfr_match(), None);
     }
 
     #[test]

@@ -76,6 +76,41 @@ impl Report {
         self.checks.insert("iboot1", check);
     }
 
+    /// Called only after the exact IPSW, installed SFR metadata, NOR,
+    /// both EAN bundles, SEP and running iBoot1 have been cross-checked.
+    /// A matching live SFR measurement resolves an abbreviated handoff.
+    /// The original system_fw reading and independent checks stay intact.
+    pub(crate) fn confirm_reference(&mut self) {
+        let handoff = &self.checks["system_fw"];
+        let abbreviated = matches!(
+            (&handoff.observed, &handoff.expected),
+            (Some(v), Some(full)) if version(v) && version(full)
+                && full.strip_prefix(v).is_some_and(|rest| rest.starts_with('.'))
+        );
+        if self.source != "live"
+            || self.release == Fail
+            || (handoff.state != Pass && !abbreviated)
+            || [
+                "boot_sfr_manifest",
+                "sfr_version",
+                "sfr_build",
+                "sfr_proposed",
+                "iboot1",
+                "iboot2",
+                "os_fw",
+            ]
+            .iter()
+            .any(|key| self.checks[*key].state != Pass)
+        {
+            return;
+        }
+        self.checks.insert(
+            "booted_reference",
+            Check::new(Pass, Some("matched"), Some("matched")),
+        );
+        self.release = Pass;
+    }
+
     /// Only the release records and running boot evidence contribute here.
     /// Neither this verdict nor the diagnostics grant permission to write.
     pub fn verdict(&self) -> Verdict {
@@ -136,10 +171,17 @@ impl Report {
                 .strip_prefix(running)
                 .is_some_and(|s| s.starts_with('.'))
         {
-            let _ = writeln!(
-                out,
-                "  /chosen reports {running}, which may be abbreviated. This boot cannot confirm the full SFR/current version {recorded}."
-            );
+            if self.checks.contains_key("booted_reference") {
+                let _ = writeln!(
+                    out,
+                    "  /chosen reports {running}. The boot manifest and exact reference match SFR/current version {recorded}."
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  /chosen reports {running}, which may be abbreviated. This boot cannot confirm the full SFR/current version {recorded}."
+                );
+            }
         }
         match self.checks["power"].state {
             Unknown => out.push_str("  Power is unknown. No usable host power readings were available.\n"),
@@ -243,6 +285,15 @@ fn report(f: &Facts, requested: Option<(&str, &str)>, root: Option<&Path>, live:
     } else {
         Unknown
     };
+    let boot_hash = match live.then(|| f.boot_sfr_match()).flatten() {
+        Some(true) => Check::new(Pass, Some("matched"), Some("matched")),
+        Some(false) => {
+            release = Fail;
+            Check::new(Fail, Some("different"), Some("matched"))
+        }
+        None => Check::new(Unknown, None, Some("matched")),
+    };
+    checks.insert("boot_sfr_manifest", boot_hash);
     let mut os_boot = Check::compare(second, None, iboot);
     fn numeric(s: Option<&str>) -> Option<&str> {
         s.filter(|v| iboot(v))?.split_once('-').map(|(_, n)| n)
@@ -533,6 +584,41 @@ mod tests {
         let mut report = assess(&f, TARGET, false);
         report.expect_iboot(expected);
         assert_eq!(report.verdict(), Verdict::Inconsistent);
+    }
+
+    #[test]
+    fn resolving_abbreviated_handoff_requires_live_exact_reference_and_current_ticket() {
+        let mut f = facts();
+        f.chosen_system_fw = Some("27.2".into());
+        f.chosen_os_fw = Some("13.5".into());
+        f.adt_source = Some("sysfs");
+        f.adt_storage = Some(crate::sysfw::AdtStorage {
+            boot_sfr_hash: Some([7; 48]),
+            ..Default::default()
+        });
+        f.sfr_ticket_sha384 = Some([7; 48]);
+        let live = |f: &Facts| report(f, TARGET, None, true);
+        let mut good = live(&f);
+        assert_eq!(good.verdict(), Verdict::Unknown);
+        good.confirm_reference();
+        assert_eq!(good.verdict(), Verdict::Meets);
+        assert!(good.checks["system_fw"].state == Unknown);
+        assert!(good.checks["active_slot"].state == Unknown);
+        let mut fixture = assess(&f, TARGET, false);
+        fixture.confirm_reference();
+        assert_eq!(fixture.verdict(), Verdict::Unknown);
+        let mut wrong = live(&f);
+        wrong.expect_iboot("mBoot-20457.41.3");
+        wrong.confirm_reference();
+        assert_eq!(wrong.verdict(), Verdict::Inconsistent);
+        f.sfr_ticket_sha384 = None;
+        let mut missing = live(&f);
+        missing.confirm_reference();
+        assert_eq!(missing.verdict(), Verdict::Unknown);
+        f.sfr_ticket_sha384 = Some([8; 48]);
+        let mut conflict = live(&f);
+        conflict.confirm_reference();
+        assert_eq!(conflict.verdict(), Verdict::Inconsistent);
     }
 
     #[test]

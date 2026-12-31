@@ -148,6 +148,8 @@ check_json 1 '.action == "error" and (.error | contains("strictly newer"))' \
     "${download[@]}" --current 27.3.1 --sha256 "$pin"
 
 candidate=(upgrade --dry-run --offline --ipsw "$ipsw" "${snapshot[@]}" --target 27.3.1)
+check_json 2 '.action == "error" and (.error | contains("--reference-ipsw"))' \
+    "${candidate[@]}" --reference-ipsw "$ipsw"
 check_json 6 '.hardware_writes == false and .candidate.published == false and
     .candidate.ipsw_build == "26C91" and .candidate.device_class == "j313ap" and
     (.candidate.components | length == 2) and .live_commit_ready == false' "${candidate[@]}" --build 26C91

@@ -181,6 +181,8 @@ commands:
                                download also needs a complete, verified cache entry
   sysfw upgrade     report readiness only. Live installation is disabled (exit 6)
       --dry-run --ipsw <file>  check local payloads against this Mac's --isc
+      --reference-ipsw <file>  first verify this boot using the installed release
+                               (requires --inspect-nor and a local candidate)
       --include-fud            also check Update IM4Ps marked IsFUDFirmware
                                (download, upgrade --dry-run, verify and stage)
       --include-peripherals    include FUD plus Timer, TCON and SE package checks
@@ -416,6 +418,7 @@ struct Args {
     cache_dir: Option<PathBuf>,
     sha256: Option<String>,
     signer_sha256: Option<String>,
+    reference_ipsw: Option<String>,
     current: Option<String>,
     fixture_root: Option<PathBuf>,
     bundle: Option<PathBuf>,
@@ -976,6 +979,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--cache-dir" => a.cache_dir.replace(value.into()).map(drop),
             "--sha256" => a.sha256.replace(value).map(drop),
             "--signer-sha256" => a.signer_sha256.replace(value).map(drop),
+            "--reference-ipsw" => a.reference_ipsw.replace(value).map(drop),
             "--current" => a.current.replace(value).map(drop),
             "--fixture-root" => a.fixture_root.replace(value.into()).map(drop),
             "--bundle" => a.bundle.replace(value.into()).map(drop),

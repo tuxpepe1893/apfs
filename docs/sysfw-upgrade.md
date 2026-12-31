@@ -72,7 +72,9 @@ SHA-256 of the DER signing certificate with `verify --inspect-nor
 read from the same machine only establishes continuity across checks.
 
 An optional eighth script argument names a **local IPSW for the installed
-release**. Alternatively, compare a release independently with
+release**. This runs `upgrade --dry-run --inspect-nor` with both
+`--reference-ipsw "$REFERENCE"` and `--ipsw "$IPSW"` against one inventory.
+Alternatively, compare a release independently with
 
 ```sh
 sudo aurora-stub sysfw verify --inspect-nor --isc "$ISC" --disk "$DISK" \
@@ -86,8 +88,12 @@ reconstructs the matching IFW, NEFW and SEP files in memory, using this
 release's ticket and the installed object order and generations, and compares
 their SHA-384 digests with those of the installed files. This does not export
 the ticket or reuse it for an update. A successful comparison appears under
-`reference`. The overall exit can still be 4 when the running system reports
-only a major and minor version. For a newer build, the preview instead
+`reference`. When the live ADT's `/chosen/secure-boot-hashes/sfr-manifest-hash`
+matches the SFR ticket, a verified reference can resolve an abbreviated
+major and minor handoff. The original handoff remains visible. This proof
+does not identify the physical flash slot. A mismatch blocks staging and
+a missing measurement cannot resolve the abbreviation. Fixtures never supply
+a live boot measurement. For a newer build, the preview instead
 lists unchanged, different and unbound tags relative to the installed ticket.
 The older ticket cannot authorize changed payloads.
 
@@ -310,7 +316,9 @@ If that file is absent, root can inspect the
 [Aura reserved-memory ADT](https://github.com/aurora-silicon/aura/blob/92ffd525f23ceaca85fd1505dc7f3e64d79b5e5e/src/kboot.c#L15306-L15336)
 through an already exposed, uniquely identified `phram` device. Only the
 read-only MTD character alias is eligible. The parser reads headers and
-selected storage and model properties, skipping unrelated property values.
+selected storage, boot measurement and model properties, skipping unrelated
+property values. It reports the SFR ticket comparison without exporting
+the measurement.
 It never loads a kernel module or copies the raw RAM tree to disk.
 
 The populated ADT distinguishes SPI NOR firmware extents from ANS PCIe NAND
