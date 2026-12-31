@@ -10,7 +10,7 @@ fn sample() -> (J, J) {
     let layout = json::parse(
         r#"{
         "sfr_version":"27.2.1","sfr_build":"26B131","iboot":"mBoot-20457.41.3",
-        "matched_ifw":"ifw2","nor_generations_by_ifw":{"ifw1":52,"ifw2":51},
+        "matched_ifw":"ifw2","nor_generations_by_ifw":{"ifw1":51,"ifw2":52},
         "ticket_bytes":4000,"nor_envelope_bytes":8104,
         "ean_directory_bytes":134217728,"ean_used_bytes":16777216,
         "ean":{
@@ -74,6 +74,20 @@ fn separates_generation_domains_and_uses_the_matching_bundle_order() {
     assert!(check(&plan, false).is_err());
     set(&mut plan, "declared_current", J::Str("27.2".into()));
     assert!(check(&plan, true).is_err());
+}
+
+#[test]
+fn rejects_older_tied_or_exhausted_sfr_header_generations() {
+    for generation in [50, 51, u32::MAX] {
+        let (mut layout, plan) = sample();
+        let nor = layout
+            .as_object_mut()
+            .unwrap()
+            .get_mut("nor_generations_by_ifw")
+            .unwrap();
+        set(nor, "ifw2", int(generation.into()));
+        assert!(project(&layout, &plan).is_err());
+    }
 }
 
 #[test]

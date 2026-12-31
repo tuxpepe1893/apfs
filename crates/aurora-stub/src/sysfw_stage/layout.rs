@@ -102,8 +102,7 @@ pub(crate) fn project(layout: &J, plan: &J) -> Result<J> {
     let overhead = number(layout, "nor_envelope_bytes")?;
     let used = number(layout, "ean_used_bytes")?;
     let capacity = number(layout, "ean_directory_bytes")?;
-    if number(nor, "ifw1")? == number(nor, "ifw2")?
-        || ticket > super::MAX_TICKET_BYTES
+    if ticket > super::MAX_TICKET_BYTES
         || !(2 * ticket + 1..=2 * ticket + 2 * BLOCK).contains(&overhead)
         || used < 4 * BLOCK
         || used > capacity
@@ -130,6 +129,10 @@ pub(crate) fn project(layout: &J, plan: &J) -> Result<J> {
         "ifw2" => "ifw1",
         _ => refuse!("invalid SFR-matching IFW"),
     };
+    let highest = number(nor, keep)?;
+    if highest <= number(nor, other)? || highest == u64::from(u32::MAX) {
+        refuse!("SFR must match the highest NOR generation with room for an increment");
+    }
     let mut sizes = BTreeMap::new();
     for c in field(plan, "components")?
         .as_array()
@@ -267,6 +270,8 @@ fn from_report(report: &J, plan: &J, require_candidate: bool) -> Result<(J, J)> 
             != J313_REGIONS.iter().map(|r| u64::from(r.size)).sum()
         || number(nor, "slot_bytes")? != SLOT as u64
         || field(nor, "active_slot")? != &J::Null
+        || field(nor, "header_integrity_verified")? != &J::Bool(true)
+        || field(nor, "highest_generation_matches_sfr")? != &J::Bool(true)
         || field(nor, "sfr_sep_digest_checked")? != &J::Bool(true)
         || ![
             "ean_crc_valid",

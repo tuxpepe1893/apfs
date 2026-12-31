@@ -41,7 +41,8 @@ fn sample() -> (Facts, Vec<u8>) {
         page[..8].copy_from_slice(b"HUFA\x01\0\0\0");
         page[8..12].copy_from_slice(&(10 - i as u32).to_le_bytes());
         page[12..16].copy_from_slice(&(start as u32).to_le_bytes());
-        page[32..64].fill(0x42);
+        let digest = sha384(&page[..32]);
+        page[32..64].copy_from_slice(&digest[..32]);
         let boot = im4p_with_desc(
             b"illb",
             format!("mBoot-20200.{}.1", 4 - i).as_bytes(),
@@ -97,7 +98,76 @@ fn correlates_tickets_without_selecting_by_index_or_generation() {
     assert_eq!(r.records[1].generation, 10);
     assert!(r.records[1].matches_sfr);
     assert_eq!(r.json().get("active_slot"), Some(&J::Null));
+    assert_eq!(
+        r.json().get("header_integrity_verified"),
+        Some(&J::Bool(true))
+    );
+    assert_eq!(
+        r.json().get("highest_generation_matches_sfr"),
+        Some(&J::Bool(true))
+    );
     assert!(!r.json().to_pretty_string().contains("ECID"));
+}
+
+#[test]
+fn checks_both_hufa_v1_headers_before_using_their_offsets() {
+    let (facts, mut data) = sample();
+    // Independent test vectors for the two synthetic 32-byte header prefixes.
+    for (i, digest) in [
+        "853869d414aaf62ebd13df3628af050a5e99813e2e87945124f767fa846bbde8",
+        "8808f30dc9fe638fa1d4f03da48216a984ba66c5ecc2f7f4360b3f6ca8145b74",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let start = i * PAGE;
+        let page = &mut data[start..start + PAGE];
+        assert_eq!(crate::hash::hex(&page[32..64]), *digest);
+        assert_eq!(
+            parse_header(page).unwrap(),
+            (10 - i as u32, (DIRECTORY + i * SLOT) as u32)
+        );
+        for bit in 0..64 * 8 {
+            page[bit / 8] ^= 1 << (bit % 8);
+            assert!(parse_header(page).is_err(), "header {i} bit {bit}");
+            page[bit / 8] ^= 1 << (bit % 8);
+        }
+        for len in [0, 31, 32, 63, 64, PAGE - 1] {
+            assert!(parse_header(&page[..len]).is_err());
+        }
+        data[start + 63] ^= 1;
+        assert!(
+            decode(&data, &facts)
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch")
+        );
+        data[start + 63] ^= 1;
+    }
+}
+
+#[test]
+fn conflicting_nor_priority_is_visible_and_never_identifies_an_active_slot() {
+    let (mut f, mut data) = sample();
+    let page = &mut data[PAGE..2 * PAGE];
+    page[8..12].copy_from_slice(&11u32.to_le_bytes());
+    let digest = sha384(&page[..32]);
+    page[32..64].copy_from_slice(&digest[..32]);
+    let r = Report {
+        signers: [[1; 32], [2; 32]],
+        records: decode(&data, &f).unwrap(),
+        ean: BTreeMap::new(),
+        baseline: Baseline::default(),
+    };
+    assert_eq!(
+        r.json().get("highest_generation_matches_sfr"),
+        Some(&J::Bool(false))
+    );
+    assert_eq!(r.json().get("active_slot"), Some(&J::Null));
+    f.adt_source = Some("sysfs");
+    f.adt_storage.as_mut().unwrap().boot_sfr_hash = f.sfr_ticket_sha384;
+    assert_eq!(f.boot_sfr_match(), Some(true));
+    assert!(r.measured(&f).unwrap().is_none());
 }
 
 #[test]
@@ -146,6 +216,8 @@ fn rejects_torn_headers_corrupt_objects_and_trailing_data() {
     assert!(decode(&data, &f).is_err());
     data[at] ^= 1;
     data[PAGE + 12..PAGE + 16].copy_from_slice(&(DIRECTORY as u32).to_le_bytes());
+    let digest = sha384(&data[PAGE..PAGE + 32]);
+    data[PAGE + 32..PAGE + 64].copy_from_slice(&digest[..32]);
     assert!(decode(&data, &f).is_err());
 }
 

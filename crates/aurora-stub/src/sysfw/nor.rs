@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
 //! Read-only correlation of the two HUFA v1 records observed on J313.
-//! Header bytes 32..64 are opaque. Neither their integrity nor the ROM's
-//! selection rule follows from the ticket and iBoot comparisons here.
+//! The SHA-384 prefix covers the header, independently of IMG4 verification.
+//! The generation ordering describes the directory, not physical boot evidence.
 use super::{Facts, NorRegion};
 use crate::error::{Error, Result, refuse};
 use crate::hash::sha384;
@@ -64,10 +64,22 @@ struct Baseline {
 }
 
 impl Report {
+    /// A discrepancy could reflect fallback or an interrupted transition.
+    /// Inspect both records but withhold the layout in that case. decode()
+    /// already requires two distinct generations and one SFR ticket match.
+    fn highest_generation_matches_sfr(&self) -> bool {
+        let [a, b] = &self.records;
+        if a.generation > b.generation {
+            a.matches_sfr
+        } else {
+            b.matches_sfr
+        }
+    }
+
     /// Transfer geometry and observed object order to an unprivileged
     /// rehearsal. Never include device identifiers, tickets or restore data.
     pub(crate) fn measured(&self, f: &Facts) -> Result<Option<J>> {
-        if f.boot_sfr_match() != Some(true) {
+        if f.boot_sfr_match() != Some(true) || !self.highest_generation_matches_sfr() {
             return Ok(None);
         }
         let (Some(release), Some(summary)) = (&f.sfr, &f.ean_summary) else {
@@ -156,7 +168,11 @@ impl Report {
         println!(
             "  Both IM4M signatures, the pinned T8103 issuer and certificate constraints match."
         );
-        println!("  Freshness, physical selection and header integrity remain unknown.");
+        println!(
+            "  Both HUFA header checksums match. Highest generation matches SFR/current = {}",
+            self.highest_generation_matches_sfr()
+        );
+        println!("  Freshness and physical selection remain unknown.");
     }
 
     pub(crate) fn json(&self) -> J {
@@ -203,7 +219,11 @@ impl Report {
             ("sfr_sep_digest_checked".into(), J::Bool(true)),
             ("slot_bytes".into(), J::Int(SLOT as i64)),
             ("active_slot".into(), J::Null),
-            ("header_integrity_verified".into(), J::Bool(false)),
+            ("header_integrity_verified".into(), J::Bool(true)),
+            (
+                "highest_generation_matches_sfr".into(),
+                J::Bool(self.highest_generation_matches_sfr()),
+            ),
             ("apple_signature_verified".into(), J::Bool(false)),
         ]))
     }
@@ -232,18 +252,28 @@ fn layout(f: &Facts) -> Result<()> {
     Ok(())
 }
 
-fn parse_record(page: &[u8], images: &[u8], f: &Facts) -> Result<Record> {
+/// Only the observed J313 v1 layout. Verify the header before following
+/// its offset. This unkeyed checksum does not authenticate the firmware.
+fn parse_header(page: &[u8]) -> Result<(u32, u32)> {
     if page.len() != PAGE
         || &page[..8] != b"HUFA\x01\0\0\0"
         || page[16..32].iter().chain(&page[64..]).any(|&b| b != 0xff)
     {
         refuse!("unrecognized HUFA v1 header");
     }
+    if sha384(&page[..32])[..32] != page[32..64] {
+        refuse!("HUFA v1 header checksum mismatch");
+    }
     let generation = u32::from_le_bytes(page[8..12].try_into().unwrap());
     let start = u32::from_le_bytes(page[12..16].try_into().unwrap());
     if generation == 0 || ![DIRECTORY, DIRECTORY + SLOT].contains(&(start as usize)) {
         refuse!("invalid HUFA generation or offset");
     }
+    Ok((generation, start))
+}
+
+fn parse_record(page: &[u8], images: &[u8], f: &Facts) -> Result<Record> {
+    let (generation, start) = parse_header(page)?;
     let slot = images
         .get(start as usize..start as usize + SLOT)
         .ok_or_else(|| Error::Refused("truncated NOR extent".into()))?;

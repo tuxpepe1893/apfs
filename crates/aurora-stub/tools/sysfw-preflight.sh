@@ -129,6 +129,7 @@ expect() {
 expect 0-or-3 "$out/before.json" "${live[@]}" status "${inputs[@]}" --inspect-recovery "${target[@]}"
 jq -e '.health.source == "live" and .recovery_container == true and .pending == false and
     .boot_sfr_ticket_match == true and .ean_crc_valid == true and .nor_inspection.sfr_sep_digest_checked == true and
+    .nor_inspection.header_integrity_verified == true and .nor_inspection.highest_generation_matches_sfr == true and
     (.nor_inspection.records | length == 2 and all(.[]; .embedded_signature_checked == true and .pinned_t8103_profile_verified == true)) and
     (.recovery_inspection.records | map({version,build})) == .system_recovery and
     (.recovery_inspection.records | length > 0 and all(.[];

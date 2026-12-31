@@ -195,6 +195,23 @@ These checks cover selected files and the authenticated root. They do not
 read every sealed file through the hash tree, establish which record would
 boot or prove that a firmware rollback would work.
 
+The J313 inspector verifies the checksum of both HUFA v1 headers before
+using their offsets. It compares bytes 32–63 with the first 32 bytes of
+SHA-384 over bytes 0–31, following the [published M1 header
+description](https://rotcee.github.io/posts/secure-rom-m1-vs-m5/).
+Both records on the inspected Mac passed. The inspector restricts the
+directory to two distinct records in the first two 4 KiB pages, with
+erased space in the remaining 30 pages. A checksum detects accidental
+corruption. Firmware authentication and boot measurement are separate.
+
+The inspector reports whether the record with the higher unsigned
+generation matches the SFR ticket. On the inspected Mac, generation 51
+matched and generation 50 did not. A discrepancy with the higher
+generation leaves the records available for inspection but withholds the
+layout used for staging. Measured staging requires room for a generation
+increment. Obtain a fresh inventory for `--layout-from` if an older
+report lacks these checks.
+
 Each observed HUFA v1 record refers to one region containing two IMG4
 objects, `illb` and `ansf`. Both include a restore record (IM4R) in addition
 to the ticket. The reader checks its structure without exporting the value.
@@ -203,7 +220,8 @@ ticket to a unique IFW record, checks the SFR-matching boot version against
 iBoot1 and verifies the SFR SEP digest. It also checks the payload CRCs,
 ticket bindings and byte-for-byte reconstruction of both IFW bundles and
 NEFW. NOR and EAN generations can differ. Neither a matching ticket nor a
-larger generation proves physical selection. The header integrity field, freshness and fallback boot remain unverified.
+larger generation proves physical selection. Freshness and fallback boot
+remain unverified.
 
 The Linux inspector verifies both IM4M body signatures and the issuing
 signature on the exact T8103 leaf certificate with `/usr/bin/openssl`. The
