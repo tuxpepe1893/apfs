@@ -1,7 +1,8 @@
 # Offline system firmware checks in an ARM64 VM
 
 This opt-in Linux harness boots one disposable [QEMU virt](https://www.qemu.org/docs/master/system/arm/virt.html)
-guest with one CPU, 640 MiB of RAM and 16 KiB pages. It passes no disks, host
+guest with one CPU, 640 MiB of RAM (1 GiB with `--ota`) and 16 KiB pages.
+It passes no disks, host
 devices, host directories or network interfaces. The guest uses compressed RAM
 for temporary files. All test state disappears on poweroff.
 
@@ -72,7 +73,11 @@ version unknown. The guest hashes the RAM device before and after the CLI checks
 
 Pass `--adt PATH` to check a raw J313 restore ADT up to 16 MiB. Pass
 `--ipsw PATH` to preview a reduced J313 archive up to 48 MiB containing its
-BuildManifest and required Update components. Both inputs are optional.
+BuildManifest and required Update components. Pass `--ota PATH` to stage and
+reopen a [J313 Software Update boot subset](../../../docs/sysfw-upgrade.md#firmware-from-mac-software-update)
+up to 64 MiB. The guest also changes a recorded restore disk digest, updates
+the local plan checksum and requires the independent source check to reject
+the modified receipt. All three inputs are optional.
 Keep vendor files outside the repository and omit device-specific tickets
 and keys. The harness copies these files into the private initramfs.
 

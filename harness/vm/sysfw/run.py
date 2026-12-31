@@ -142,11 +142,11 @@ def tool(name):
     return path
 
 
-def add_phram(command, work):
+def add_phram(command, work, memory_mib):
     """Expose one RAM page via the guest kernel's reserved-memory phram driver."""
-    # QEMU virt RAM begins at 0x40000000. Reserve a page 512 MiB in,
-    # above the kernel and initramfs of this 640 MiB machine.
-    addr = "60000000"
+    # QEMU virt RAM begins at 0x40000000. Reserve a page 128 MiB
+    # below the end of RAM, above the kernel and initramfs.
+    addr = f"{0x40000000 + ((memory_mib - 128) << 20):x}"
     dtb = work / "virt.dtb"
     phram = work / "phram.bin"
     # Dump the DTB for the exact same machine, accelerator and CPU.
@@ -204,6 +204,8 @@ def build_initrd(path, args):
         archive.file("fixtures/restore.adt", fixture(args.adt, 16))
     if args.ipsw:
         archive.file("fixtures/restore.ipsw", fixture(args.ipsw, 48))
+    if args.ota:
+        archive.file("fixtures/ota.zip", fixture(args.ota, 64))
     archive.file("init", (HERE / "guest.sh").read_bytes(), 0o755)
     with gzip.open(path, "wb", compresslevel=1) as out:
         out.write(archive.finish())
@@ -217,6 +219,7 @@ def main():
                         help="16 KiB ARM64 Image matching the installed zram modules")
     parser.add_argument("--adt", type=Path, help="raw J313 restore ADT, up to 16 MiB")
     parser.add_argument("--ipsw", type=Path, help="reduced J313 Update archive, up to 48 MiB")
+    parser.add_argument("--ota", type=Path, help="J313 Software Update boot ZIP, up to 64 MiB")
     parser.add_argument("--phram", action="store_true", help="expose the synthetic ADT in guest RAM")
     parser.add_argument("--tcg", action="store_true", help="use software emulation")
     args = parser.parse_args()
@@ -231,16 +234,19 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         image = Path(work) / "initrd.gz"
         build_initrd(image, args)
+        # Preserve room for the initial rootfs and compressed initramfs
+        # when a real OTA subset is present alongside the IPSW fixture.
+        memory_mib = 1024 if args.ota else 640
         command = [
             "qemu-system-aarch64", "-machine", "virt,gic-version=3,highmem=off",
-            "-accel", accel, "-cpu", cpu, "-m", "640M", "-smp", "1",
+            "-accel", accel, "-cpu", cpu, "-m", f"{memory_mib}M", "-smp", "1",
             "-no-user-config", "-nodefaults", "-display", "none", "-monitor", "none",
             "-serial", "stdio", "-nic", "none", "-no-reboot",
             "-kernel", args.kernel, "-initrd", image,
             "-append", "console=ttyAMA0 rdinit=/init panic=-1 oops=panic loglevel=5",
         ]
         if args.phram:
-            add_phram(command, image.parent)
+            add_phram(command, image.parent, memory_mib)
         print(f"Booting QEMU virt ({accel}, cpu={cpu}) with {args.kernel}", flush=True)
         try:
             proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

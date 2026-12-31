@@ -19,6 +19,7 @@ pub mod bundle;
 pub(crate) mod layout;
 mod metadata;
 mod nor;
+pub(crate) mod ota;
 mod peripheral;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -241,6 +242,7 @@ pub struct NandSnapshotBundle {
 pub struct PreparedStage {
     measured: Option<(JsonValue, JsonValue)>,
     ota_boot: archive::BootObjects,
+    ota_requirements: Option<JsonValue>,
     metadata: Option<metadata::Metadata>,
     unselected: Vec<(String, Option<Vec<u8>>)>,
     peripherals: peripheral::Checks,
@@ -1356,6 +1358,13 @@ pub(super) fn verify_installed(
     }
     let mut result = nor.reference(&prep.components, &metadata.files)?;
     let coverage = nor.coverage(&prep.components, &prep.unselected, &prep.ota_boot)?;
+    if let Some(req) = &prep.ota_requirements {
+        nor.check_ota_ticket(&plan)?;
+        result
+            .as_object_mut()
+            .unwrap()
+            .insert("ota_ticket_requirements".into(), req.clone());
+    }
     result
         .as_object_mut()
         .unwrap()
@@ -1611,14 +1620,16 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         parsed_ticket.as_ref().zip(apticket_bytes.as_deref()),
         args.selection != Selection::Core,
     )?;
-    let ota_boot = if prefix == "AssetData/boot/"
+    let (ota_boot, ota_requirements) = if prefix == "AssetData/boot/"
         && variant == "Customer Software Update"
         && device_class == "j313ap"
         && args.selection != Selection::Core
     {
-        archive::check_ota(&zip, entries, &components, parsed_ticket.as_ref())?
+        let files = archive::check_ota(&zip, entries, &components, parsed_ticket.as_ref())?;
+        let requirements = ota::requirements(entries, &components, &files)?;
+        (files, Some(requirements))
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), None)
     };
     let peripherals = args.selection.inspect(&zip, prefix, entries)?;
     let metadata = metadata::load(
@@ -1739,9 +1750,10 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
             (name.clone(), digest)
         })
         .collect();
-    Ok(PreparedStage {
+    let prep = PreparedStage {
         measured: None,
         ota_boot,
+        ota_requirements,
         peripherals,
         unselected,
         metadata,
@@ -1767,7 +1779,13 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         ean_nefw_bundle,
         nand_snapshot,
         nor_regions,
-    })
+    };
+    if prep.ota_requirements.is_some()
+        && let Some(signed) = parsed_ticket.as_ref()
+    {
+        ota::check(&build_plan_json(&prep, &[]), signed)?;
+    }
+    Ok(prep)
 }
 
 /// Build `SystemVersion.plist` XML bytes for `SFR/proposed/`.
@@ -2192,6 +2210,9 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
         "ipsw_metadata".into(),
         JsonValue::Bool(prep.metadata.is_some()),
     );
+    if let Some(req) = &prep.ota_requirements {
+        root.insert("ota_ticket_requirements".into(), req.clone());
+    }
     if !prep.ota_boot.is_empty() {
         let extra = prep
             .ota_boot

@@ -33,7 +33,7 @@ echo 180 >/proc/sys/vm/swappiness
 mount -t tmpfs -o size=1450M tmp /tmp
 cd /tmp
 
-filters=(sysfw image4:: upgrade_sfr pending_sfr os_qualification)
+filters=(sysfw plist:: image4:: upgrade_sfr pending_sfr os_qualification)
 if ! sysfw-tests "${filters[@]}" --test-threads=1 >results 2>&1; then
     cat results
     exit 1
@@ -254,6 +254,34 @@ if [[ -f /fixtures/restore.ipsw ]]; then
     check_json 4 '.nor_slot_model.payload_order == ["illb","ansf"] and
         .nor_slot_model.restore_records_included == false and .nor_slot_model.personalized_fit == null' \
         stage --dry-run --ipsw /fixtures/restore.ipsw --device-class j313ap "${device[@]}" --adt /fixtures/synthetic-nor.adt
+fi
+if [[ -f /fixtures/ota.zip ]]; then
+    # Optional real J313 boot subset. Check in guest RAM, with no network
+    # and no Apple signing service or hardware attached.
+    ota=/tmp/software-update
+    from_ota=(--offline --ipsw /fixtures/ota.zip --include-peripherals)
+    check_json 4 '.published == true and .hardware_writes == false and
+        .installation_authorized == false and .ipsw_metadata == true and
+        .variant == "Customer Software Update" and
+        .ota_ticket_requirements.production_mode == true and
+        .ota_ticket_requirements.security_mode == true and
+        .ota_ticket_requirements.without_payload == ["ftap","ftsp","rfta","rfts"] and
+        (.ota_ticket_requirements.manifest_sha384 | keys) == ["krnl","msys","rdsk","rkrn","rosi"] and
+        .additional_ota_objects.rtsc.key == "RestoreTrustCache" and
+        .ota_ticket_requirements.object_count ==
+          ((.components|length) + (.additional_ota_objects|length) + 9)' \
+        stage "${from_ota[@]}" --device-class j313ap "${device[@]}" --output "$ota"
+    jq -Mc '{ipsw_version,ipsw_build,objects:.ota_ticket_requirements.object_count}' result.json
+    check_json 0 '.artifacts_verified == true and .source_artifacts_verified == (.plan.artifacts|length)' \
+        verify --bundle "$ota" "${from_ota[@]}"
+    # A locally regenerated checksum cannot establish the vendor's digest.
+    plan=$ota/stage-plan.json
+    jq -c '.ota_ticket_requirements.manifest_sha384.rdsk = ("00" * 48)' "$plan" >altered.json
+    cat altered.json >"$plan"
+    read -r digest _ <<<"$(sha256sum "$plan")"
+    printf '%s' "$digest" >"$ota/stage-plan.sha256"
+    check_json 1 '.action == "error" and (.error | contains("ota_ticket_requirements"))' \
+        verify --bundle "$ota" "${from_ota[@]}"
 fi
 sha256sum --check fixtures.sha256
 echo SYSFW_VM_PASS

@@ -233,7 +233,11 @@ class Cache(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.args = SimpleNamespace(cache_dir=self.root, cli=Path(__file__),
                                     offline=False, version="27.3.1", build="26C91")
-        self.plan = dict(components=[{}], peripheral_checks=[])
+        self.plan = dict(components=[dict(manifest_digest_ok=True)], peripheral_checks=[],
+                         additional_ota_objects={"rtsc": {}},
+                         ota_ticket_requirements=dict(object_count=2, production_mode=True,
+                                                      security_mode=True, manifest_sha384={},
+                                                      without_payload=[]))
         self.dest = self.root / "ota/j313ap-27.3.1-26C91"
 
     @staticmethod
@@ -282,8 +286,9 @@ class Cache(unittest.TestCase):
         ok = dict(exit_code=4, ipsw_metadata=True, published=False, hardware_writes=False,
                   installation_authorized=False, ipsw_version=self.args.version,
                   ipsw_build=self.args.build, variant=ota.SFR, device_class=ota.CLASS,
-                  components=[dict(manifest_digest_ok=True)])
+                  **self.plan)
         for change in [{}, dict(published=True), dict(hardware_writes=True), dict(components=[]),
+                       dict(ota_ticket_requirements={}), dict(additional_ota_objects={}),
                        dict(ipsw_build="27A1"), dict(exit_code=0), dict(installation_authorized=True)]:
             run.return_value = SimpleNamespace(returncode=4, stdout=json.dumps({**ok, **change}))
             args = self.args.cli, self.dest, self.args.version, self.args.build

@@ -234,6 +234,19 @@ for `krnl`, `msys`, `rdsk`, `rkrn` and `rosi`. The four entries `ftap`,
 `ftsp`, `rfta` and `rfts` lack a file and digest in that manifest.
 A release match never certifies the complete archive or the restore path.
 
+For the J313 Software Update profile, `ota_ticket_requirements` records
+the full set of required objects across staged components, additional
+boot objects and the remaining manifest entries. The reader checks the
+production Update rules and both production and security mode flags for
+each signed object. It includes `RestoreRamDisk` and `RestoreTrustCache`,
+which the OS stub request builder omits. `InputDevice` is covered by a
+signed digest even though its manifest marks `Trusted` false. A matching
+ticket must include the four fileless entries with the expected digest
+width. Their values cannot be verified against an absent file. The
+reference check compares this profile with the installed ticket. A
+candidate comparison requires a separate ticket. No signing request is
+sent. A ticket comparison cannot establish freshness.
+
 The optional `--include-fud` flag adds non-restore IM4Ps under `Firmware/` marked
 `IsFUDFirmware`. These can include GPU, display, input and other coprocessor
 firmware. An Update identity can reference the same ZIP member with

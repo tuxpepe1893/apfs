@@ -211,7 +211,11 @@ if [[ -n $reference ]]; then
                                 (.unmatched|length) + (.entries_without_digest|length)))
     ' "$out/preview.json" >/dev/null
     if $reference_ota; then
-        jq -e '.reference.manifest_coverage | .unmatched == [] and .ambiguous == []' "$out/preview.json" >/dev/null
+        jq -e '.reference |
+            .ota_ticket_requirements.object_count == .manifest_coverage.signed_objects and
+            .ota_ticket_requirements.without_payload == .manifest_coverage.entries_without_digest and
+            (.ota_ticket_requirements.manifest_sha384|keys) == (.manifest_coverage.manifest_only|keys) and
+            .manifest_coverage.unmatched == [] and .manifest_coverage.ambiguous == []' "$out/preview.json" >/dev/null
     fi
     echo "Verified the live boot manifest, IFW, NEFW, SEP and SFR metadata against $current"
     jq '.reference.manifest_coverage | .manifest_only |= length' "$out/preview.json"
@@ -251,9 +255,15 @@ jq -es '
     $before.sfr_current == $preview.sfr_current and $before.nor_inspection == $preview.nor_inspection and
     $before.system_recovery == $preview.system_recovery and
     $before.ifw_headers == $preview.ifw_headers and $before.product == $download.product and
-    $download.manifest_checked == true and $download.payload_digests_checked == ($stage.components|length) and
+    $download.manifest_checked == true and
+    $download.payload_digests_checked == (($stage.components|length)+($stage.additional_ota_objects|length)) and
     $download.release.build == $stage.ipsw_build and $download.release.version == $stage.ipsw_version and
     $preview.candidate.components == $stage.components and $stage == $verify.plan and
+    $preview.candidate.additional_ota_objects == $stage.additional_ota_objects and
+    $preview.candidate.ota_ticket_requirements == $stage.ota_ticket_requirements and
+    (if $download.source == "apple-ota-boot" then
+        $stage.ota_ticket_requirements.object_count == $download.required_ticket_objects
+    else $stage.ota_ticket_requirements == null end) and
     $stage.ipsw_metadata == true and $preview.candidate.declared_boot_paths == $stage.declared_boot_paths and
     $stage.peripheral_checks == $preview.candidate.peripheral_checks and
     $stage.peripheral_checks == $download.peripheral_checks and

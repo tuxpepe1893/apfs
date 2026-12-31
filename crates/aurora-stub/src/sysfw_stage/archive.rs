@@ -93,7 +93,7 @@ fn disk_image(
     Ok(size)
 }
 
-fn no_payload(key: &str, entry: &P, info: &P) -> bool {
+pub(super) fn no_payload(key: &str, entry: &P, info: &P) -> bool {
     matches!(key, "ftap" | "ftsp" | "rfta" | "rfts")
         && entry.get("Digest").is_none()
         && info.get("Path").is_none()

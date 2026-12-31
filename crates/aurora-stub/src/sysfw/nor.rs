@@ -614,6 +614,10 @@ impl Report {
         Ok(result)
     }
 
+    pub(crate) fn check_ota_ticket(&self, plan: &J) -> Result<()> {
+        stage::ota::check(plan, &Manifest::parse(&self.baseline.ticket)?)
+    }
+
     /// Report which entries were rehashed from the reference archive, which
     /// are only matched by a unique manifest digest, and which lack a match.
     /// This does not select, download or authorize any additional components.

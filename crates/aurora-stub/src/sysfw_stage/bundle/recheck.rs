@@ -102,6 +102,7 @@ pub(crate) fn against_ipsw(
         "ipsw_metadata",
         "declared_boot_paths",
         "additional_ota_objects",
+        "ota_ticket_requirements",
         "expected_iboot",
         "components",
         "unselected_manifest_keys",

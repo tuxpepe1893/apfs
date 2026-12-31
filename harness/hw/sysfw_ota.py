@@ -529,6 +529,11 @@ def validate(cli, path, version, build):
             and plan.get("variant") == SFR and plan.get("device_class") == CLASS
             and plan["components"] and all(c["manifest_digest_ok"] for c in plan["components"]),
             plan.get("error", "aurora-stub refused the OTA firmware archive"))
+    req = plan.get("ota_ticket_requirements", {})
+    require(req.get("production_mode") is True and req.get("security_mode") is True
+            and req.get("object_count") == len(plan["components"]) + len(plan["additional_ota_objects"])
+            + len(req["manifest_sha384"]) + len(req["without_payload"]),
+            "missing or inconsistent J313 OTA ticket requirements")
     return plan
 
 
@@ -576,7 +581,8 @@ def cache_entry(args):
     return dict(action="download", source="apple-ota-boot", product=PRODUCT,
                 path=str(dest / "firmware.zip"), sha256=info["sha256"], cache_hit=hit,
                 release=dict(version=args.version, build=args.build), provenance=info,
-                manifest_checked=True, payload_digests_checked=len(plan["components"]),
+                manifest_checked=True, required_ticket_objects=plan["ota_ticket_requirements"]["object_count"],
+                payload_digests_checked=len(plan["components"]) + len(plan["additional_ota_objects"]),
                 peripheral_checks=plan["peripheral_checks"], hardware_writes=False,
                 installation_authorized=False, live_commit_ready=False, exit_code=0)
 
