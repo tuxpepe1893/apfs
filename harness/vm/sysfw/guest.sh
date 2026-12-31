@@ -216,6 +216,10 @@ check_json 4 '.published == true and (.artifacts | length == 5)' \
     "${stage[@]}" --include-peripherals --output /tmp/peripherals
 check_json 0 '.artifacts_verified == true and .source_artifacts_verified == 5' \
     verify --bundle /tmp/peripherals --offline --ipsw "$ipsw" --include-peripherals
+check_json 2 '.action == "error" and (.error | contains("--inspect-archive"))' \
+    verify --inspect-archive --ipsw "$ipsw" --bundle "$bundle"
+check_json 1 '.action == "error" and (.error | contains("BaseSystem"))' \
+    verify --inspect-archive --offline --ipsw "$ipsw" --include-peripherals --bundle /tmp/peripherals
 timer=/tmp/peripherals/peripherals/Timer,RTKitOS,1.rkos
 [[ $(<"$timer") == new! ]]
 printf 'old!' >"$timer"

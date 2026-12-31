@@ -196,6 +196,9 @@ commands:
                     evidence, or recheck a rehearsal with --bundle <directory>
       --ipsw <file>            with --bundle, rebuild artifacts from the local source
                                using the same --include-* selection as stage
+      --inspect-archive        check all Update entries in a full J313 IPSW
+                               (with --bundle --ipsw --include-peripherals).
+                               Encrypted images need Apple's public key service.
       --inspect-nor --ipsw <file>  compare matching release with the installed ticket
       --expected-iboot <text>  require the exact running iBoot1 version
   sysfw history     report current/fallback/proposed records or a saved --bundle
@@ -438,6 +441,7 @@ struct Args {
     swap_ean: bool,
     inspect_nor: bool,
     inspect_recovery: bool,
+    inspect_archive: bool,
     sysfw_selection: sysfw_stage::Selection,
     // upgrade-stub options
     upgrade_status: bool,
@@ -748,6 +752,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--include-peripherals"
                 | "--inspect-nor"
                 | "--inspect-recovery"
+                | "--inspect-archive"
                 | "--swap-ean"
         ) {
             if inline.is_some() {
@@ -908,6 +913,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     } else {
                         Selection::Peripherals
                     };
+                    continue;
+                }
+                "--inspect-archive" => {
+                    if std::mem::replace(&mut a.inspect_archive, true) {
+                        return Err(usage("--inspect-archive given twice".into()));
+                    }
                     continue;
                 }
                 "--inspect-recovery" => {

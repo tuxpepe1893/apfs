@@ -212,6 +212,39 @@ Reopening the bundle rechecks the model and file placement. Neither the
 unpersonalized nor the ticket-bearing rehearsal includes fresh restore
 records or a flashable NOR image.
 
+## Inspecting the full J313 Update identity
+
+Use `harness/hw/sysfw-preflight.sh --latest --inspect-archive` for the
+extended check. To repeat just that step with a local IPSW and an existing
+bundle staged with `--include-peripherals`, run as an ordinary user
+
+```sh
+aurora-stub sysfw verify --bundle "$BUNDLE" --ipsw "$IPSW" \
+    --include-peripherals --inspect-archive --json
+```
+
+This inspects the selected Update identity, including restore and OS assets
+which are outside the firmware proposal. It may contact Apple's public key
+service to read Apple Encrypted Archive (AEA) images. It sends no device
+identity or signing request. With `--offline` the CLI refuses encrypted
+images before contacting that service. The hardware script rejects
+`--inspect-archive` together with `--offline-catalog`.
+
+Allow several minutes for this check. The reader streams the decoded disk
+images into SHA-384. The recovery image also needs space for a temporary
+file on a Linux filesystem supporting `O_TMPFILE` under `$TMPDIR` or
+`/tmp` (about 1.8 GB for 26C91). It has no directory entry and is released
+when closed. The reader compares the APFS seal and SystemVersion with the
+archive's BaseSystemVolume and release. The candidate root is verified
+against local archive metadata. It has no fresh device ticket.
+
+`archive_inspection` accounts for every entry by digest scope. Shared
+IM4Ps use the effective type for each manifest entry. Timer restore
+subfiles (`rrko`) have a separate check from update subfiles (`rkos`).
+The report keeps partial display and Secure Element checks and entries
+without a file or digest separate. No restore object or OS disk image is
+added to the firmware bundle by this inspection.
+
 ## Inventory and release selection
 
 Set `ISC` to the Mac's iSCPreboot partition and `DISK` to its entire internal

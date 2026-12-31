@@ -257,6 +257,16 @@ fn base_system(vol: &Volume<'_>, node: &stub::Node, entries: &Plist) -> Result<(
     Ok(())
 }
 
+/// Check the release and seal of a candidate BaseSystem. The csys payload
+/// is bound to the supplied Update manifest. A ticket is a separate check.
+pub(crate) fn verify_candidate(file: std::fs::File, csys: &[u8], release: &Release) -> Result<()> {
+    let expected = udif::volume_root(csys)?;
+    if udif::verify_archive(file, &expected)? != *release {
+        refuse!("sealed BaseSystem release disagrees with the Update manifest");
+    }
+    Ok(())
+}
+
 fn boot_sets(vol: &Volume<'_>) -> Result<BTreeMap<String, String>> {
     let mut sets = BTreeMap::new();
     for (uuid, node) in stub::list(vol, &required(vol, "")?)? {
@@ -336,7 +346,7 @@ fn correlate(f: &Facts, isc: &Arc<Volume<'static>>, rec: &Arc<Volume<'static>>) 
             let raw = read(rec, &object, 64 << 20)?;
             check_object(&raw, &t, &signed, tag, digest)?;
             if tag == "csys" {
-                root = Some(udif::signed_root(Img4::parse(&raw)?.im4p.payload)?);
+                root = Some(udif::volume_root(Img4::parse(&raw)?.im4p.payload)?);
             }
             verified.insert(tag.to_owned(), J::Str(key.into()));
         }

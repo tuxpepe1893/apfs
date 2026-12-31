@@ -29,6 +29,7 @@ hmac = "0.12.1"
 lzfse_rust = "0.2.1"
 p256 = { version = "0.13.2", default-features = false, features = ["ecdh", "pem", "pkcs8"] }
 sha2 = "0.10.9"
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

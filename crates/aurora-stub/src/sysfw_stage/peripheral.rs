@@ -37,6 +37,14 @@ fn digest<'a>(obj: &'a P, field: &str, n: usize) -> Result<&'a [u8]> {
 // The Timer manifest binds the rkos subfile. rrko is a distinct restore
 // entry, even on versions where both happen to have identical contents.
 fn timer<'a>(raw: &'a [u8], expected: &[u8]) -> Result<&'a [u8]> {
+    timer_subfile(raw, expected, b"rkos")
+}
+
+pub(super) fn timer_subfile<'a>(
+    raw: &'a [u8],
+    expected: &[u8],
+    wanted: &[u8; 4],
+) -> Result<&'a [u8]> {
     let u32le = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap()) as usize;
     if raw.len() < 48 || &raw[32..40] != b"rkosftab" || raw[44..48] != [0; 4] {
         refuse!("invalid Timer FTAB header");
@@ -48,7 +56,7 @@ fn timer<'a>(raw: &'a [u8], expected: &[u8]) -> Result<&'a [u8]> {
     let start = 48 + count * 16;
     let mut entries = BTreeSet::new();
     let mut spans = Vec::new();
-    let mut rkos = None;
+    let mut found = None;
     for entry in raw[48..start].as_chunks::<16>().0 {
         let tag = &entry[..4];
         let offset = u32le(&entry[4..8]);
@@ -65,19 +73,19 @@ fn timer<'a>(raw: &'a [u8], expected: &[u8]) -> Result<&'a [u8]> {
             refuse!("invalid or duplicate Timer FTAB entry")
         }
         spans.push((offset, end));
-        if tag == b"rkos" {
-            rkos = Some(&raw[offset..end]);
+        if tag == wanted {
+            found = Some(&raw[offset..end]);
         }
     }
     spans.sort_unstable();
     if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
         refuse!("overlapping Timer FTAB entries")
     }
-    let Some(image) = rkos else {
-        refuse!("missing Timer rkos")
+    let Some(image) = found else {
+        refuse!("missing requested Timer subfile")
     };
     if sha384(image).as_slice() != expected {
-        refuse!("Timer rkos SHA-384 mismatch");
+        refuse!("Timer subfile SHA-384 mismatch");
     }
     Ok(image)
 }
@@ -231,6 +239,11 @@ mod tests {
         let b = ftab();
         let expected = sha384(b"new!");
         assert_eq!(timer(&b, &expected).unwrap(), b"new!");
+        assert_eq!(
+            timer_subfile(&b, &sha384(b"old!"), b"rrko").unwrap(),
+            b"old!"
+        );
+        assert!(timer_subfile(&b, &expected, b"rrko").is_err());
         assert!(timer(&b, &sha384(b"old!")).is_err());
         for i in 0..b.len() {
             assert!(timer(&b[..i], &expected).is_err());

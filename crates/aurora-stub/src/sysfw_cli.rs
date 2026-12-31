@@ -108,6 +108,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--sha256",
         ],
         "verify" => &[
+            "--inspect-archive",
             "--signer-sha256",
             "--inspect-nor",
             "--inspect-recovery",
@@ -649,6 +650,13 @@ fn inspect_bundle(a: &Args, action: &str, path: &Path) -> Result<u8> {
     if let Some(source) = a.ipsw.as_deref() {
         let count = stage::bundle::against_ipsw(path, &plan, source, a.sysfw_selection)?;
         root.insert("source_artifacts_verified".into(), J::Int(count as i64));
+        if a.inspect_archive {
+            let details = stage::archive::inspect(source, &plan, a.offline)?;
+            if !a.json {
+                println!("Update archive checks\n{}", details.to_pretty_string())
+            }
+            root.insert("archive_inspection".into(), details);
+        }
         if !a.json {
             println!("Reconstructed {count} firmware artifacts from the local archive");
         }
@@ -725,6 +733,15 @@ pub fn run(a: Args) -> Result<u8> {
         "list" | "check" | "download" => return discovery(action, &a),
         "stage" => return rehearsal(a),
         _ => (),
+    }
+    if a.inspect_archive
+        && (a.bundle.is_none()
+            || a.ipsw.is_none()
+            || a.sysfw_selection != stage::Selection::Peripherals)
+    {
+        return Err(usage(
+            "--inspect-archive requires --bundle, a local --ipsw and --include-peripherals",
+        ));
     }
     if a.inspect_recovery && !a.inspect_nor {
         return Err(usage(

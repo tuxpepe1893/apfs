@@ -14,6 +14,7 @@
 //! are read back before publishing a single directory. No device writer,
 //! startup selection, nonce mutation or boot transition is implemented here.
 
+pub(crate) mod archive;
 pub mod bundle;
 mod metadata;
 mod nor;

@@ -6,12 +6,13 @@ set -euo pipefail
 umask 077
 usage() {
     echo "Run as an ordinary user with one of these forms" >&2
-    echo "  $0 --latest [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
+    echo "  $0 --latest [--inspect-archive] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
     echo "  $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY [INSTALLED_IPSW]" >&2
     exit 2
 }
 (( EUID != 0 )) || usage
 latest=false
+archive=(--offline)
 catalog=()
 reference=
 target=()
@@ -23,6 +24,13 @@ if [[ ${1:-} == --latest ]]; then
     out=$PWD/sysfw-preflight-$(date -u +%Y%m%dT%H%M%SZ)-$$
     declare -A seen=()
     while (( $# )); do
+        if [[ $1 == --inspect-archive ]]; then
+            [[ ! ${seen[$1]+set} ]] || usage
+            seen[$1]=1
+            archive=("$1")
+            shift
+            continue
+        fi
         (( $# >= 2 )) || usage
         [[ -n $1 && -n $2 ]] || usage
         case $1 in
@@ -37,6 +45,11 @@ if [[ ${1:-} == --latest ]]; then
         seen[$1]=1
         shift 2
     done
+    # A saved catalog forbids any public archive key-service requests.
+    if (( ${#catalog[@]} )) && [[ ${archive[0]} == --inspect-archive ]]; then
+        echo "--inspect-archive cannot fetch Apple archive keys with --offline-catalog" >&2
+        usage
+    fi
     # Match by Apple_APFS_ISC type, then verify the kernel parent and
     # controller. Never guess based on partition number or disk order.
     pair=$(lsblk --json --list -o KNAME,TYPE,PKNAME,PARTTYPE | jq -er '
@@ -160,7 +173,7 @@ if [[ -n $reference ]]; then
 fi
 expect 4 "$out/stage.json" "$cli" sysfw stage --offline "${identity[@]}" --ipsw "$image" --output "$out/bundle" --json
 expect 0 "$out/verify.json" "$cli" sysfw verify --bundle "$out/bundle" \
-    --ipsw "$image" --offline --include-peripherals --target "$version" --build "$build" --json
+    --ipsw "$image" "${archive[@]}" --include-peripherals --target "$version" --build "$build" --json
 jq -es '
     . as [$before,$download,$preview,$stage,$verify] |
     $preview.boot_sfr_ticket_match == true and
@@ -182,6 +195,16 @@ jq -es '
     $verify.source_artifacts_verified == ($stage.artifacts|length) and
     $stage.published == true and $stage.hardware_writes == false and $preview.hardware_writes == false
 ' "$out"/{before,download,preview,stage,verify}.json >/dev/null
+if [[ ${archive[0]} == --inspect-archive ]]; then
+    jq -e '.archive_inspection |
+        .installation_authorized == false and .base_system_root_matched == true and
+        .base_system_release_matched == true and
+        (.decoded_image_bytes_sha384_checked|length) == 6 and
+        .manifest_entries == ((.im4p_sha384|length) + (.timer_subfiles_sha384|length) +
+                              (.decoded_image_bytes_sha384_checked|length) +
+                              (.partial_package_checks|length) + (.no_file_or_digest|length))' "$out/verify.json" >/dev/null
+    jq '.archive_inspection | .im4p_sha384 |= length' "$out/verify.json"
+fi
 trap - ERR
 jq '{installed, candidate: .candidate.ipsw_version, build: .candidate.ipsw_build,
     expected_iboot: .candidate.expected_iboot, checked: (.candidate.components|length),

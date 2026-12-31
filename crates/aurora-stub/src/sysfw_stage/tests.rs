@@ -4,7 +4,7 @@ use super::*;
 use crate::image4::tests::{boolean, im4m, im4p, int_u64};
 use crate::zip::tests::archive as build_zip;
 
-fn test_archive(dir: &Path, entries: &[(&str, &[u8], u32)]) -> Archive {
+pub(super) fn test_archive(dir: &Path, entries: &[(&str, &[u8], u32)]) -> Archive {
     let path = dir.join("archive.zip");
     fs::write(&path, build_zip(entries)).unwrap();
     Archive::open(source::open(path.to_str().unwrap()).unwrap()).unwrap()
@@ -248,7 +248,7 @@ fn stage_rejects_incomplete_ambiguous_and_unsafe_payloads() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn tmp_dir(tag: &str) -> PathBuf {
+pub(super) fn tmp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "aurora-stub-sysfw-stage-{tag}-{}",
         std::process::id()

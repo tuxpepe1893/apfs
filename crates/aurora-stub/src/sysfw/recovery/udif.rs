@@ -13,14 +13,14 @@ const APFS: [u8; 16] = [
     0xef, 0x57, 0x34, 0x7c, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac,
 ];
 
-pub(super) fn signed_root(data: &[u8]) -> Result<[u8; 32]> {
+pub(super) fn volume_root(data: &[u8]) -> Result<[u8; 32]> {
     // Limit this comparison to the observed v2 SHA-256 csys payload.
     if data.len() != 208
         || data[..16] != [2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 32, 0, 0, 0]
         || data[48..].iter().any(|b| *b != 0)
         || data[16..48] == [0u8; 32]
     {
-        refuse!("unsupported signed BaseSystem volume root");
+        refuse!("unsupported BaseSystem volume root");
     }
     Ok(data[16..48].try_into().unwrap())
 }
@@ -43,6 +43,10 @@ fn trailer(b: &[u8; 512], size: u64) -> Result<Trailer> {
     let xml = u64be(b, 216);
     let length = u64be(b, 224);
     let sectors = u64be(b, 492);
+    // 26C91 puts the trailer on the next 512-byte boundary. The installed
+    // recovery releases put it immediately after the XML. Check any gap below.
+    let contiguous = xml.checked_add(length).and_then(|v| v.checked_add(SECTOR));
+    let aligned = contiguous.and_then(|v| v.checked_next_multiple_of(SECTOR));
     if &b[..4] != b"koly"
         || u32be(b, 4) != 4
         || u32be(b, 8) != 512
@@ -52,7 +56,11 @@ fn trailer(b: &[u8; 512], size: u64) -> Result<Trailer> {
         || u64be(b, 32) != xml
         || !(1..=1 << 20).contains(&length)
         || !(4..=(8 << 30) / SECTOR).contains(&sectors)
-        || xml.checked_add(length).and_then(|v| v.checked_add(512)) != Some(size)
+        || u64be(b, 40) != 0
+        || u64be(b, 48) != 0
+        || u32be(b, 56) != 1
+        || u32be(b, 60) != 1
+        || (contiguous != Some(size) && aligned != Some(size))
     {
         refuse!("invalid or unsupported BaseSystem UDIF trailer");
     }
@@ -169,9 +177,10 @@ fn read(vol: &Volume<'_>, id: u64, mut pos: u64, mut buf: &mut [u8]) -> io::Resu
     Ok(())
 }
 
+type ReadAt = dyn Fn(u64, &mut [u8]) -> io::Result<()> + Send + Sync;
+
 struct Image {
-    volume: Arc<Volume<'static>>,
-    file_id: u64,
+    read: Box<ReadAt>,
     spans: Vec<Span>,
     offset: u64,
     len: u64,
@@ -204,12 +213,7 @@ impl Device for Image {
                 .ok_or(io::ErrorKind::InvalidData)?;
             let n = (s.end - pos).min(buf.len() as u64) as usize;
             match s.source {
-                Some(start) => read(
-                    &self.volume,
-                    self.file_id,
-                    start + pos - s.start,
-                    &mut buf[..n],
-                )?,
+                Some(start) => (self.read)(start + pos - s.start, &mut buf[..n])?,
                 None => buf[..n].fill(0),
             }
             buf = &mut buf[n..];
@@ -224,18 +228,40 @@ pub(super) fn verify(
     node: &stub::Node,
     expected: &[u8; 32],
 ) -> Result<super::Release> {
+    let id = node.id;
+    verify_image(
+        node.size,
+        expected,
+        Box::new(move |offset, buf| read(&volume, id, offset, buf)),
+    )
+}
+
+// The same bounded decoder handles a file from the installed Recovery volume
+// and an anonymous temporary file filled from a checked local archive.
+pub(super) fn verify_archive(file: std::fs::File, root: &[u8; 32]) -> Result<super::Release> {
+    use std::os::unix::fs::FileExt;
+    verify_image(
+        file.metadata()?.len(),
+        root,
+        Box::new(move |offset, buf| file.read_exact_at(buf, offset)),
+    )
+}
+
+fn verify_image(size: u64, expected: &[u8; 32], read: Box<ReadAt>) -> Result<super::Release> {
     let mut footer = [0; 512];
-    let offset = node
-        .size
+    let offset = size
         .checked_sub(512)
         .ok_or_else(|| Error::Refused("short BaseSystem".into()))?;
-    read(&volume, node.id, offset, &mut footer)?;
-    let t = trailer(&footer, node.size)?;
-    let mut xml = vec![0u8; t.length];
-    read(&volume, node.id, t.xml, &mut xml)?;
+    read(offset, &mut footer)?;
+    let t = trailer(&footer, size)?;
+    let mut xml = vec![0u8; (offset - t.xml) as usize];
+    read(t.xml, &mut xml)?;
+    if xml[t.length..].iter().any(|b| *b != 0) {
+        refuse!("nonzero BaseSystem UDIF trailer padding");
+    }
+    xml.truncate(t.length);
     let mut image = Image {
-        volume,
-        file_id: node.id,
+        read,
         spans: extents(&t, &xml)?,
         offset: 0,
         len: t.sectors * SECTOR,
@@ -256,7 +282,7 @@ pub(super) fn verify(
     };
     let vol = Volume::open(&cx, *oid)?;
     if !vol.superblock().is_sealed() || vol.seal_sha256() != Some(expected) {
-        refuse!("BaseSystem APFS seal disagrees with signed csys root")
+        refuse!("BaseSystem APFS seal disagrees with csys root")
     }
     // The sealed volume reader checks the tree path and file hash records.
     let version = super::read(
@@ -276,14 +302,14 @@ mod tests {
     fn csys_rejects_unknown_format_missing_hash_and_reserved_bytes() {
         let mut data = [0u8; 208];
         data[..16].copy_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 32, 0, 0, 0]);
-        assert!(signed_root(&data).is_err());
+        assert!(volume_root(&data).is_err());
         data[16..48].fill(0x44);
-        assert_eq!(signed_root(&data).unwrap(), [0x44; 32]);
-        assert!(signed_root(&data[..207]).is_err());
+        assert_eq!(volume_root(&data).unwrap(), [0x44; 32]);
+        assert!(volume_root(&data[..207]).is_err());
         for off in [0, 4, 8, 12, 48, 207] {
             let mut changed = data;
             changed[off] ^= 1;
-            assert!(signed_root(&changed).is_err());
+            assert!(volume_root(&changed).is_err());
         }
     }
 
@@ -295,7 +321,7 @@ mod tests {
     fn bounded_single_fork_ends_just_before_trailer() {
         let mut footer = [0u8; 512];
         footer[..4].copy_from_slice(b"koly");
-        for (at, value) in [(4, 4u32), (8, 512), (12, 1)] {
+        for (at, value) in [(4, 4u32), (8, 512), (12, 1), (56, 1), (60, 1)] {
             footer[at..at + 4].copy_from_slice(&value.to_be_bytes());
         }
         for (at, n) in [(32, 1024), (216, 1024), (224, 30), (492, 4)] {
@@ -305,7 +331,22 @@ mod tests {
         let t = trailer(&footer, size).unwrap();
         assert_eq!((t.xml, t.length, t.sectors), (1024, 30, 4));
         assert!(trailer(&footer, size - 1).is_err());
-        for at in [0, 4, 8, 12, 16, 24, 32, 216, 224, 492] {
+        assert!(trailer(&footer, size + 1).is_err());
+        let aligned = size.next_multiple_of(512);
+        assert!(trailer(&footer, aligned).is_ok());
+        assert!(trailer(&footer, aligned + 512).is_err());
+        let source = move |offset: u64, buf: &mut [u8]| {
+            if offset == aligned - 512 {
+                buf.copy_from_slice(&footer)
+            } else {
+                buf.fill(0);
+                buf[30] = 1;
+            }
+            Ok(())
+        };
+        let err = verify_image(aligned, &[0; 32], Box::new(source)).unwrap_err();
+        assert!(err.to_string().contains("padding"));
+        for at in [0, 4, 8, 12, 16, 24, 32, 40, 48, 56, 60, 216, 224, 492] {
             let mut data = footer;
             data[at] ^= 1;
             assert!(trailer(&data, size).is_err());
