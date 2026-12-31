@@ -14,7 +14,8 @@ system firmware and its own hardware qualification.
 ## Single-machine checks on an M1 MacBook Air
 
 On a J313AP running Linux, the [hardware preflight](../harness/hw/sysfw-preflight.sh)
-checks the installed firmware, downloads a specific UniversalMac IPSW, compares
+checks the installed firmware and stored recovery files, downloads a
+specific UniversalMac IPSW, compares
 the Update identity against the installed payloads, stages unpersonalized
 files and verifies their receipts. It uses no second computer or macOS.
 **It stops before authorization, physical writes or activation.** Run as an
@@ -52,7 +53,7 @@ harness/hw/sysfw-preflight.sh target/release/aurora-stub "$ISC" "$DISK" \
 
 Reusing the cache rechecks the image. Use a new output directory for each
 attempt. The reports in `before.json` and `preview.json` must agree on
-installed SFR, NOR and IFW evidence. The script also compares the selected
+installed SFR, NOR, IFW and recovery releases. The script also compares the selected
 build and components with the independently reopened bundle. A successful
 rehearsal can still report inadequate power or incomplete SEP diagnostics.
 
@@ -69,6 +70,26 @@ the read-only MTD character alias against sysfs and requires the observed
 J313 firmware geometry in the Apple device tree. It reads only the 128 KiB
 directory and two 2 MiB firmware regions. The rest of the 7 MiB Linux
 partition includes unrelated data and is excluded.
+
+The hardware script adds `--inspect-recovery` on its initial read. With
+`--inspect-nor`, this also works for standalone `status`, `verify` and
+`upgrade --dry-run`. On J313 it locates a unique System Recovery partition
+on the same internal GPT as iSC and checks both against Linux partition
+geometry. Each iSCPreboot SystemRecovery ticket must match a single boot
+directory in Recovery, the device identity, the pinned T8103 profile and
+18 boot objects in the local BuildManifest. The report lists the checked
+objects under `recovery_inspection.records`.
+
+This reads each entire arm64eBaseSystem.dmg (about 1.5 GB on the tested
+releases) and checks SHA-384 against local metadata. Separately, it reads the
+nested GPT and APFS volume without a kernel mount. The APFS root must match
+the ticket-bound `csys` root and the sealed SystemVersion.plist must match
+the release. The reader accepts the single-volume, stored-sector and
+zero-gap UDIF layouts tested with 26.6.2 (25G83) and 26.3 (25D125).
+It rejects unsupported layouts, missing records and changing checkpoints.
+These checks cover selected files and the authenticated root. They do not
+read every sealed file through the hash tree, establish which record would
+boot or prove that a firmware rollback would work.
 
 Each observed HUFA v1 record refers to one region containing two IMG4
 objects, `illb` and `ansf`. Both include a restore record (IM4R) in addition

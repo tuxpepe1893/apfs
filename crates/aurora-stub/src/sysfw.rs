@@ -25,6 +25,7 @@ use crate::stub;
 #[cfg(target_os = "linux")]
 mod phram;
 pub(super) mod nor;
+pub(super) mod recovery;
 
 /// The macOS release every fleet stub is pinned to; the default `--target`.
 /// A version policy, not a hardware gate: any Mac below it gets the same plan.
@@ -2267,6 +2268,27 @@ mod tests {
         0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec,
         0xac,
     ];
+
+    #[test]
+    fn recovery_logical_gpt_requires_readonly_matching_headers_and_mbr() {
+        use apfuse_fs::{FileDevice, partition::read_only_partitions};
+        let path = gpt_image("ro-gpt", &[(APFS_TYPE, 6, 40)]);
+        let inspect = |ro, bs| read_only_partitions(&FileDevice::open(&path, ro).unwrap(), bs);
+        let parts = inspect(true, 4096).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].offset, 6 * 4096);
+        assert!(inspect(false, 4096).is_err());
+        for bs in [0, 512, 1023, 131072] {
+            assert!(inspect(true, bs).is_err());
+        }
+        let clean = std::fs::read(&path).unwrap();
+        for at in [510, 4096, 8192, 59 * 4096, 63 * 4096] {
+            let mut damaged = clean.clone();
+            damaged[at] ^= 1;
+            std::fs::write(&path, damaged).unwrap();
+            assert!(inspect(true, 4096).is_err());
+        }
+    }
 
     #[test]
     fn recovery_container_from_gpt() {

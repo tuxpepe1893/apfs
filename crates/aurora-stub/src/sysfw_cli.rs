@@ -27,6 +27,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
     match action {
         "status" => &[
             "--inspect-nor",
+            "--inspect-recovery",
             "--json",
             "--target",
             "--disk",
@@ -109,6 +110,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
         "verify" => &[
             "--signer-sha256",
             "--inspect-nor",
+            "--inspect-recovery",
             "--ipsw",
             "--include-fud",
             "--offline",
@@ -129,6 +131,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
             "--include-fud",
             "--include-peripherals",
             "--inspect-nor",
+            "--inspect-recovery",
             "--json",
             "--ipsw",
             "--build",
@@ -715,6 +718,11 @@ pub fn run(a: Args) -> Result<u8> {
         "stage" => return rehearsal(a),
         _ => (),
     }
+    if a.inspect_recovery && !a.inspect_nor {
+        return Err(usage(
+            "--inspect-recovery requires --inspect-nor and the internal disk",
+        ));
+    }
     if a.inspect_nor
         && (a.bundle.is_some()
             || a.isc.is_none()
@@ -860,6 +868,14 @@ pub fn run(a: Args) -> Result<u8> {
         if !a.json {
             report.print();
         }
+    }
+    if a.inspect_recovery {
+        let recovery =
+            sysfw::recovery::inspect(&f, a.isc.as_deref().unwrap(), a.disk.as_deref().unwrap())?;
+        if !a.json {
+            println!("  Stored recovery checks\n{}", recovery.to_pretty_string());
+        }
+        root.insert("recovery_inspection".into(), recovery);
     }
     root.insert("os_stub".into(), os_handoff(&f)?);
     if !a.json {

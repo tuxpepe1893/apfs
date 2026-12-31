@@ -784,7 +784,10 @@ const MAX_TICKET_BYTES: u64 = 1 << 20; // Same limit as tss::identity_from_isc.
 
 /// PlistValue::get returns the first matching key. Reject ambiguous inputs
 /// before consulting fields that determine what will be staged.
-fn unique_dict<'a>(v: &'a PlistValue, label: &str) -> Result<&'a [(String, PlistValue)]> {
+pub(crate) fn unique_dict<'a>(
+    v: &'a PlistValue,
+    label: &str,
+) -> Result<&'a [(String, PlistValue)]> {
     let Some(entries) = v.as_dict() else {
         refuse!("BuildManifest {label} is not a dictionary");
     };

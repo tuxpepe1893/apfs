@@ -189,6 +189,8 @@ commands:
                                (download, upgrade --dry-run and stage)
       --inspect-nor            cross-check live SPI NOR, SFR and EAN read only
                                (also available for status and verify)
+      --inspect-recovery       also verify stored recovery boot files on J313
+                               (requires --inspect-nor, reads full disk images)
       --target <v> --build <b> require this exact release for the candidate
   sysfw verify      check --target <version> --build <build> against SFR and boot
                     evidence, or recheck a rehearsal with --bundle <directory>
@@ -433,6 +435,7 @@ struct Args {
     stage_ean_image: Option<PathBuf>,
     swap_ean: bool,
     inspect_nor: bool,
+    inspect_recovery: bool,
     sysfw_selection: sysfw_stage::Selection,
     // upgrade-stub options
     upgrade_status: bool,
@@ -742,6 +745,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--include-fud"
                 | "--include-peripherals"
                 | "--inspect-nor"
+                | "--inspect-recovery"
                 | "--swap-ean"
         ) {
             if inline.is_some() {
@@ -902,6 +906,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     } else {
                         Selection::Peripherals
                     };
+                    continue;
+                }
+                "--inspect-recovery" => {
+                    if std::mem::replace(&mut a.inspect_recovery, true) {
+                        return Err(usage("--inspect-recovery given twice".into()));
+                    }
                     continue;
                 }
                 "--inspect-nor" => {
@@ -2314,6 +2324,9 @@ mod tests {
     #[test]
     fn sysfw_nor_requires_explicit_live_read_only_inputs() {
         for action in ["upgrade", "status", "verify"] {
+            let a = parse_args(&["sysfw", action, "--inspect-recovery"]).unwrap();
+            assert!(sysfw_cli::run(a).is_err());
+            assert!(parse_args(&["sysfw", action, "--inspect-recovery", "--inspect-recovery"]).is_err());
             let a = parse_args(&["sysfw", action, "--inspect-nor"]).unwrap();
             assert!(sysfw_cli::run(a).is_err());
             assert!(parse_args(&["sysfw", action, "--inspect-nor", "--inspect-nor"]).is_err());

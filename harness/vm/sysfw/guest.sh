@@ -112,6 +112,10 @@ done
 snapshot=(--fixture-root /snapshot --adt /fixtures/synthetic-nor.adt)
 check_json 2 '.action == "error" and (.error | contains("--inspect-nor"))' \
     status --fixture-root /snapshot --inspect-nor --isc /fixtures/j313.adt --disk /fixtures/j313.adt
+check_json 2 '.action == "error" and (.error | contains("--inspect-recovery"))' \
+    status --inspect-recovery --isc /fixtures/j313.adt --disk /fixtures/j313.adt
+check_json 2 '.action == "error" and (.error | contains("--inspect-nor"))' \
+    status --inspect-nor --inspect-recovery --fixture-root /snapshot --isc /fixtures/j313.adt --disk /fixtures/j313.adt
 check_json 3 '.soc == "t8103" and .board == "j313" and .verdict == "below" and
     .installed == "27.2" and .boot_region_bytes == 4325376 and .nor_writable == false' \
     status "${snapshot[@]}" --target 27.3.1

@@ -21,7 +21,7 @@ struct Table {
 }
 
 fn read_table(
-    image: &FileDevice,
+    image: &dyn Device,
     bs: usize,
     sectors: u64,
     primary: bool,
@@ -98,6 +98,42 @@ fn read_table(
     }))
 }
 
+fn check_mirrors(a: &Table, b: &Table) -> io::Result<()> {
+    if a.header.layout != b.header.layout || a.digest != b.digest {
+        return Err(invalid("primary and backup GPT maps disagree"));
+    }
+    Ok(())
+}
+
+/// Inspect a logical read-only image without a host file descriptor. This
+/// exposes no writable subdevice. Require both copies and a protective MBR.
+pub fn read_only_partitions(image: &dyn Device, sector_size: usize) -> io::Result<Vec<Partition>> {
+    if !image.is_read_only()
+        || !sector_size.is_power_of_two()
+        || !(512..=65536).contains(&sector_size)
+    {
+        return Err(invalid(
+            "expected a read-only device and valid logical sector size",
+        ));
+    }
+    let size = image.size().ok_or_else(|| invalid("unknown image size"))?;
+    let sectors = size / sector_size as u64;
+    if sectors < 4 || !size.is_multiple_of(sector_size as u64) {
+        return Err(invalid("invalid GPT image geometry"));
+    }
+    let mut mbr = [0u8; 512];
+    image.read_at(0, &mut mbr)?;
+    if !gpt::protective_mbr(&mbr, sectors) {
+        return Err(invalid("inconsistent protective MBR in logical image"));
+    }
+    let a = read_table(image, sector_size, sectors, true)?
+        .ok_or_else(|| invalid("missing primary GPT"))?;
+    let b = read_table(image, sector_size, sectors, false)?
+        .ok_or_else(|| invalid("missing backup GPT"))?;
+    check_mirrors(&a, &b)?;
+    Ok(a.partitions)
+}
+
 /// A validated map bound to its opened backing device.
 #[derive(Debug)]
 pub struct Gpt {
@@ -152,8 +188,8 @@ impl Gpt {
             if sectors < 4 || !size.is_multiple_of(bs as u64) {
                 continue;
             }
-            let primary = read_table(&image, bs, sectors, true);
-            let backup = read_table(&image, bs, sectors, false);
+            let primary = read_table(image.as_ref(), bs, sectors, true);
+            let backup = read_table(image.as_ref(), bs, sectors, false);
             if matches!((&primary, &backup), (Ok(None), Ok(None))) {
                 continue;
             }
@@ -162,9 +198,7 @@ impl Gpt {
             let backup = backup.and_then(|h| h.ok_or_else(|| invalid("missing backup GPT header")));
             let (table, mut warning) = match (primary, backup) {
                 (Ok(a), Ok(b)) => {
-                    if a.header.layout != b.header.layout || a.digest != b.digest {
-                        return Err(invalid("primary and backup GPT maps disagree"));
-                    }
+                    check_mirrors(&a, &b)?;
                     (a, None)
                 }
                 (Ok(a), Err(e)) => (a, Some(format!("using primary GPT only: {e}"))),
