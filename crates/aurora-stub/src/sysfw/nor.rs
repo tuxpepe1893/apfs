@@ -579,7 +579,6 @@ impl Report {
         let current = self.current()?;
         let mut rebuilt = Vec::new();
         let ticket = self.baseline.ticket.as_slice();
-        let digest = sha384(ticket);
         // Only the ticket-bound bytes for this exact release reach here.
         // Rebuild in RAM and compare with the whole installed bundle,
         // including the intermediate IMG4 wrappers, header and end padding.
@@ -588,16 +587,13 @@ impl Report {
             ("nefw", Role::EanNonEssential),
         ] {
             let observed = &self.ean[key];
-            let mut images = BTreeMap::new();
-            for c in components.iter().filter(|c| c.role == role) {
-                let tag = stage::tag_name(c)?;
-                images.insert(tag, stitch_img4(&c.raw_bytes, ticket)?);
-            }
-            let objects = stage::ordered_ean(
+            let bytes = stage::layout::rebuild_ean(
+                components,
+                role,
+                ticket,
                 &observed.tags,
-                images.iter().map(|(k, v)| (*k, v.as_slice())),
+                observed.generation,
             )?;
-            let bytes = stage::build_ean_inner_bundle(observed.generation, &digest, &objects)?;
             if sha384(&bytes) != observed.digest {
                 refuse!("IPSW reconstruction disagrees with the installed {key} bundle");
             }

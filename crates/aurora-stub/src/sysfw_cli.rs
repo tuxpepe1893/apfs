@@ -131,6 +131,7 @@ pub fn options(action: &str) -> &'static [&'static str] {
         "history" => &["--json", "--bundle"],
         "recover" => &["--json", "--bundle"],
         "upgrade" => &[
+            "--apticket",
             "--reference-ipsw",
             "--include-fud",
             "--include-peripherals",
@@ -822,6 +823,16 @@ pub fn run(a: Args) -> Result<u8> {
         None
     };
     if action == "upgrade" {
+        if a.apticket.is_some()
+            && (!a.inspect_nor
+                || a.mode != Some(Mode::DryRun)
+                || a.ipsw.is_none()
+                || a.sysfw_selection == stage::Selection::Core)
+        {
+            return Err(usage(
+                "upgrade --apticket requires --dry-run --inspect-nor --ipsw and --include-fud or --include-peripherals",
+            ));
+        }
         if a.reference_ipsw
             .as_ref()
             .is_some_and(|path| path.contains("://") || !a.inspect_nor || a.ipsw.is_none())
@@ -993,6 +1004,7 @@ pub fn run(a: Args) -> Result<u8> {
                 a.build.as_deref(),
                 nor.as_ref(),
                 a.sysfw_selection,
+                a.apticket.as_deref(),
             )?;
             if !a.json {
                 println!(

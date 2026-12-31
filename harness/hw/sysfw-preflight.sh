@@ -6,7 +6,7 @@ set -euo pipefail
 umask 077
 usage() {
     echo "Run as an ordinary user with one of these forms" >&2
-    echo "  $0 --latest [--inspect-archive] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
+    echo "  $0 --latest [--inspect-archive] [--apticket FILE] [--cli FILE] [--cache-dir DIR] [--output NEW_DIR] [--reference-ipsw FILE] [--offline-catalog FILE]" >&2
     echo "  $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY [INSTALLED_IPSW]" >&2
     exit 2
 }
@@ -14,6 +14,7 @@ usage() {
 latest=false
 archive=(--offline)
 catalog=()
+ticket=()
 reference=
 target=()
 if [[ ${1:-} == --latest ]]; then
@@ -38,6 +39,10 @@ if [[ ${1:-} == --latest ]]; then
             --cache-dir) cache=$2 ;;
             --output) out=$2 ;;
             --reference-ipsw) reference=$2 ;;
+            --apticket)
+                [[ -f $2 && -r $2 && ! -L $2 ]] || usage
+                ticket=(--apticket "$(realpath -e -- "$2")")
+                ;;
             --offline-catalog) catalog=(--offline --catalog "$(realpath -e -- "$2")") ;;
             *) usage ;;
         esac
@@ -136,6 +141,10 @@ if $latest; then
             expect 0 "$out/installed.json" "${live[@]}" verify "${inputs[@]}" --include-fud \
                 --offline --ipsw "$reference" --target "$version" --build "$build"
         fi
+        if (( ${#ticket[@]} )); then
+            echo "No newer candidate. The supplied ticket was not checked." >&2
+            exit 4
+        fi
         echo "SFR/current already records the listed release $version ($build). No update performed. Results in $out."
         exit 0
     fi
@@ -155,7 +164,9 @@ if $latest; then
     jq -es '.[0].release == .[1].release and .[0].product == .[1].product' "$out"/{check,download}.json >/dev/null
 fi
 image=$(jq -er '.path' "$out/download.json")
-expect 6 "$out/preview.json" "${live[@]}" upgrade --include-peripherals --dry-run --offline "${inputs[@]}" "${baseline[@]}" --build "$build" --ipsw "$image"
+preview=("${live[@]}" upgrade --include-peripherals --dry-run --offline "${inputs[@]}"
+         "${baseline[@]}" "${ticket[@]}" --build "$build" --ipsw "$image")
+expect 6 "$out/preview.json" "${preview[@]}"
 if [[ -n $reference ]]; then
     jq -e '
         .health.checks.booted_reference.status == "pass" and .health.release == "pass" and
@@ -172,10 +183,25 @@ if [[ -n $reference ]]; then
     jq '.reference.manifest_coverage | .manifest_only |= length' "$out/preview.json"
 fi
 expect 4 "$out/stage.json" "$cli" sysfw stage --offline "${identity[@]}" --ipsw "$image" \
-    --layout-from "$out/preview.json" --output "$out/bundle" --json
+    --layout-from "$out/preview.json" "${ticket[@]}" --output "$out/bundle" --json
 # Re-read hardware after publishing the unprivileged bundle. The report
-# contains no ticket or raw restore data. Do not open the bundle under sudo.
-expect 3 "$out/after.json" "${live[@]}" status "${inputs[@]}"
+# contains no raw ticket or restore data. Do not open the bundle under sudo.
+if (( ${#ticket[@]} )); then
+    expect 6 "$out/after.json" "${preview[@]}"
+    jq -es '
+        . as [$first,$stage,$last] |
+        ($stage.artifacts|map(.path)) as $paths |
+        $first.candidate == $last.candidate and
+        $last.candidate.supplied_ticket_matches_device == true and
+        $last.candidate.nonce_freshness_verified == false and
+        $stage.ticket_digests_checked == true and
+        $last.candidate.supplied_ticket_sha256 == $stage.supplied_ticket_sha256 and
+        (($paths | index("ean/ifw-bundle.bin")) != null) and
+        (($paths | index("ean/nefw-bundle.bin")) != null)
+    ' "$out"/{preview,stage,after}.json >/dev/null
+else
+    expect 3 "$out/after.json" "${live[@]}" status "${inputs[@]}"
+fi
 expect 0 "$out/verify.json" "$cli" sysfw verify --bundle "$out/bundle" \
     --layout-from "$out/after.json" --ipsw "$image" "${archive[@]}" --include-peripherals --target "$version" --build "$build" --json
 jq -es '

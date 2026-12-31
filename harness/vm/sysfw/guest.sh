@@ -191,6 +191,9 @@ check_json 0 '.source_artifacts_verified == (.plan.artifacts | length)' \
     verify --bundle "$bundle" --offline --ipsw "$ipsw"
 check_json 2 '.action == "error"' verify --bundle "$bundle" --include-fud
 check_json 2 '.action == "error"' verify --bundle "$bundle" --layout-from /dev/null
+check_json 2 '.action == "error"' upgrade --dry-run --apticket /dev/null --ipsw "$ipsw" --include-fud
+check_json 2 '.action == "error"' upgrade --dry-run --apticket /dev/null --ipsw "$ipsw" --inspect-nor --isc /dev/null --disk /dev/null
+check_json 1 '.action == "error"' stage --layout-from /dev/null --current 27.2 --apticket /dev/null --ipsw "$ipsw" --include-fud "${device[@]}"
 check_json 2 '.action == "error"' verify --layout-from /dev/null --ipsw "$ipsw"
 check_json 2 '.action == "error"' "${stage[@]}" --layout-from /dev/null --current 27.2
 check_json 1 '.action == "error"' verify --bundle "$bundle" --ipsw "$ipsw" --layout-from /dev/null

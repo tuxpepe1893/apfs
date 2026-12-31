@@ -131,3 +131,97 @@ fn estimated_ean_encoding_matches_real_der_length_boundaries() {
         assert_eq!(encoded_len, stitch_img4(&p, &ticket).unwrap().len() as u64);
     }
 }
+
+#[test]
+fn blocks_tickets_from_both_installed_generations() {
+    let f = sysfw::Facts {
+        sfr_ticket_sha384: Some([7; 48]),
+        ifw_headers: vec![sysfw::IfwHeader {
+            generation: 8,
+            key: "ifw2".into(),
+            matches_sfr: false,
+            ticket_digest: [5; 48],
+        }],
+        ..Default::default()
+    };
+    assert!(refuse_installed_ticket(&f, &[7; 48]).is_err());
+    assert!(refuse_installed_ticket(&f, &[5; 48]).is_err());
+    assert!(refuse_installed_ticket(&f, &[9; 48]).is_ok());
+}
+
+#[test]
+fn rebuild_checks_the_ticket_order_and_all_payload_bytes() {
+    use crate::sysfw_stage::VerifiedComponent;
+    let component = |tag: &[u8; 4]| VerifiedComponent {
+        manifest_key: String::new(),
+        role: Role::EanFirmware,
+        archive_path: String::new(),
+        tag: Some(*tag),
+        raw_bytes: im4p(tag, b"fixture"),
+        stitched_img4: None,
+        sha384_hex: String::new(),
+        manifest_digest_checked: true,
+        ticket_digest_checked: false,
+    };
+    let mut parts = [component(b"bat0"), component(b"dcpf")];
+    let ticket = im4m(
+        &[],
+        &[
+            (b"bat0", sha384(&parts[0].raw_bytes)),
+            (b"dcpf", sha384(&parts[1].raw_bytes)),
+        ],
+    );
+    let order = vec!["dcpf".to_owned(), "bat0".into()];
+    let bytes = rebuild_ean(&parts, Role::EanFirmware, &ticket, &order, 50).unwrap();
+    let decoded = sysfw::nor::decode_ean(&bytes, &sha384(&ticket)).unwrap();
+    assert_eq!(decoded.tags, order);
+    assert!(rebuild_ean(&parts, Role::EanFirmware, &ticket, &order[..1], 50).is_err());
+    parts[0].raw_bytes = im4p(b"bat0", b"different payload");
+    assert!(rebuild_ean(&parts, Role::EanFirmware, &ticket, &order, 50).is_err());
+}
+
+#[test]
+fn supplied_ticket_size_changes_the_projection_but_never_authorizes() {
+    // These are untrusted JSON fields. Signature checking belongs to
+    // the ticket reader before stitching, and the bundle reader on reopen.
+    let (layout, mut plan) = sample();
+    let mut components = field(&plan, "components")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .to_vec();
+    components
+        .push(json::parse(r#"{"im4p_tag":"aopf","role":"fud-im4p","raw_bytes":4096}"#).unwrap());
+    for c in &mut components {
+        set(c, "ticket_digest_ok", J::Bool(true));
+    }
+    set(&mut plan, "components", J::Array(components));
+    set(&mut plan, "ipsw_metadata", J::Bool(true));
+    set(&mut plan, "ticket_digests_checked", J::Bool(true));
+    set(
+        &mut plan,
+        "checked_signer_sha256",
+        J::Str("8f8abcf3eb213b4564f441d2053c75e2b60e219b2e084ec45286cc0247c9ea80".into()),
+    );
+    set(&mut plan, "supplied_ticket_bytes", int(8192));
+    set(&mut plan, "supplied_ticket_sha256", J::Str("a0".repeat(32)));
+    set(&mut plan, "nonce_freshness_verified", J::Bool(false));
+    let projection = project(&layout, &plan).unwrap();
+    assert_eq!(
+        number(&projection, "nor_estimated_bytes").unwrap(),
+        1763104 + 2 * (8192 - 4000)
+    );
+    assert_eq!(projection.get("personalized_fit"), Some(&J::Null));
+    assert_eq!(projection.get("active_slot"), Some(&J::Null));
+    for (key, value) in [
+        ("nonce_freshness_verified", J::Bool(true)),
+        ("supplied_ticket_bytes", int(0)),
+        ("checked_signer_sha256", J::Str("00".repeat(32))),
+        ("supplied_ticket_sha256", J::Str("invalid".into())),
+        ("ticket_digests_checked", J::Bool(false)),
+    ] {
+        let mut changed = plan.clone();
+        set(&mut changed, key, value);
+        assert!(project(&layout, &changed).is_err(), "{key}");
+    }
+}

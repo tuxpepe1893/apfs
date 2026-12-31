@@ -887,6 +887,7 @@ fn download_and_upgrade_use_the_same_hardware_and_release_checks() {
         Some("26C91"),
         None,
         Selection::Core,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -902,10 +903,32 @@ fn download_and_upgrade_use_the_same_hardware_and_release_checks() {
     ] {
         assert_eq!(report.get(flag).unwrap().as_bool(), Some(false));
     }
-    assert!(preview_upgrade(&facts, path, Some("27.3"), None, None, Selection::Core).is_err());
-    assert!(preview_upgrade(&facts, path, None, Some("26C92"), None, Selection::Core).is_err());
+    assert!(
+        preview_upgrade(
+            &facts,
+            path,
+            Some("27.3"),
+            None,
+            None,
+            Selection::Core,
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        preview_upgrade(
+            &facts,
+            path,
+            None,
+            Some("26C92"),
+            None,
+            Selection::Core,
+            None
+        )
+        .is_err()
+    );
     facts.sfr_proposed_present = true;
-    assert!(preview_upgrade(&facts, path, None, None, None, Selection::Core).is_err());
+    assert!(preview_upgrade(&facts, path, None, None, None, Selection::Core, None).is_err());
     facts.sfr_proposed_present = false;
     facts.soc_board.as_mut().unwrap().1 = "j314".into();
     assert!(check_download_payloads(&zip, &manifest, pair, &facts, Selection::Core).is_err());

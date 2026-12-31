@@ -230,8 +230,8 @@ Use a new output directory and the actual device and release values.
 For staging, `--layout-from` takes the JSON output of an
 `upgrade --dry-run --inspect-nor` with the same candidate, target and
 component selection. Supply `--current` explicitly. The command rejects
-fixture inputs, tickets and same-version overrides in this mode. For
-verification, use a fresh `status --inspect-nor --json` or a matching
+fixture inputs and same-version overrides in this mode. For
+unpersonalized verification, use a fresh `status --inspect-nor --json` or a matching
 preview. The latter also compares the candidate. Both commands require
 a local IPSW. Only device inspection requires elevated access.
 
@@ -254,6 +254,44 @@ The estimates cannot select a physical slot or establish the size of a
 new ticket. A negative margin indicates that the modeled sizes exceed
 available space. Raw objects that already exhaust the modeled space or
 counters that would require a reset stop the rehearsal.
+
+## Checking a supplied SFR ticket
+
+With a legitimate, separately obtained SFR IM4M for the candidate,
+`harness/hw/sysfw-preflight.sh --latest --apticket FILE` also rehearses
+the signed files. Keep the private output directory protected. It will
+contain the supplied ticket and the resulting device-specific images.
+The tool does not obtain a ticket or request an AP or SEP nonce.
+
+For individual commands, add the same `--apticket FILE` to the live
+`upgrade --dry-run --inspect-nor` and the unprivileged
+`stage --layout-from preview.json`. Both require an expanded selection
+(`--include-fud` or `--include-peripherals`). For the final
+`verify --bundle --ipsw --layout-from`, supply a fresh upgrade preview
+made with the same ticket. A status report alone is insufficient.
+
+* The live preview requires a matching boot measurement. It rejects both
+  installed IFW tickets, verifies the pinned T8103 profile, checks ECID,
+  board, chip, domain and modes against the installed identity, and matches
+  the ticket against every selected IM4P after tag normalization.
+* Staging verifies the signature again and compares the hash and length
+  of the supplied ticket with the preview. It builds both EAN bundles,
+  reads their headers and payloads back, checks the order and generations
+  and compares the encoded sizes with the projection. The device identity
+  comparison only occurs during live inspection.
+* Reopening the bundle checks the signer, the ticket hash and all selected
+  digest claims in the receipt. With the source archive, the verifier
+  reconstructs every firmware artifact, including the padding of both EAN
+  bundles. No receipt can authorize a write.
+
+A distinct, correctly signed ticket can still be stale. The checks on the
+AP and SEP nonce fields cover their types and lengths. This path has no
+trusted live transaction against which to compare their values.
+`nonce_freshness_verified` and `installation_authorized` stay false.
+The NOR files omit restore records. Accessory firmware has separate signing
+requirements. The shared EAN encoder has been compared against a genuine
+installed release. End-to-end testing with a newly issued update ticket
+remains outstanding.
 
 ## Inspecting the full J313 Update identity
 

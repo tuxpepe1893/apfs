@@ -1035,9 +1035,8 @@ pub(crate) fn verify_stage_ticket(
 }
 
 fn read_stage_ticket(path: &Path) -> Result<Vec<u8>> {
-    require_regular_file(path, "--apticket")?;
     let mut bytes = Vec::new();
-    File::open(path)?
+    bundle::open_regular(path, MAX_TICKET_BYTES)?
         .take(MAX_TICKET_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_TICKET_BYTES {
@@ -1235,12 +1234,12 @@ pub fn prepare_stage(args: &StageArgs) -> Result<PreparedStage> {
             || args.ean.is_some()
             || args.isc.is_some()
             || args.disk.is_some()
-            || args.apticket.is_some()
+            || (args.apticket.is_some() && args.selection == Selection::Core)
             || args.allow_same_version
             || args.current.is_none()
             || args.ipsw.contains("://"))
     {
-        return Err(crate::Error::Usage("--layout-from needs --current and a local IPSW without fixture inputs, same-version override or ticket".into()));
+        return Err(crate::Error::Usage("--layout-from needs --current and a local IPSW without fixtures or a same-version override. Add --include-fud or --include-peripherals for a ticket".into()));
     }
     for (source, destination, flag) in [
         (&args.isc, &args.stage_isc_image, "--isc"),
@@ -1324,8 +1323,9 @@ pub(super) fn verify_installed(
     Ok(result)
 }
 
-/// Verify a local candidate against a read-only inventory. This path cannot
-/// take a ticket, publish a bundle, or open an inventory source for writing.
+/// Verify a local candidate against a read-only inventory. A supplied
+/// ticket is checked in memory. This path cannot request one, publish
+/// a bundle or open a device for writing.
 pub(super) fn preview_upgrade(
     facts: &Facts,
     path: &str,
@@ -1333,18 +1333,30 @@ pub(super) fn preview_upgrade(
     build: Option<&str>,
     nor: Option<&sysfw::nor::Report>,
     selection: Selection,
+    apticket: Option<&Path>,
 ) -> Result<JsonValue> {
     require_regular_file(Path::new(path), "--ipsw")?;
     if facts.system_firmware().is_none() {
         refuse!("cannot check a candidate without an installed system firmware version");
     }
+    if apticket.is_some()
+        && (nor.is_none()
+            || facts.isc_identity.is_none()
+            || facts.boot_sfr_match() != Some(true)
+            || selection == Selection::Core)
+    {
+        refuse!(
+            "a supplied update ticket requires a measured SFR identity and expanded firmware selection"
+        );
+    }
     let args = StageArgs {
         ipsw: path.into(),
         selection,
+        apticket: apticket.map(Path::to_owned),
         target: target.map(str::to_owned),
         ..StageArgs::default()
     };
-    let prep = prepare_with_facts(&args, facts.clone())?;
+    let mut prep = prepare_with_facts(&args, facts.clone())?;
     if target.is_some_and(|v| v != prep.ipsw_version) || build.is_some_and(|b| b != prep.ipsw_build)
     {
         refuse!("candidate does not match the requested release");
@@ -1365,6 +1377,13 @@ pub(super) fn preview_upgrade(
         let coverage = report.candidate(&prep.components)?;
         if let Some(measured) = report.measured(facts)? {
             let projection = layout::project(&measured, &plan)?;
+            if prep.personalized {
+                layout::assemble(&mut prep, &projection)?;
+                plan.as_object_mut().unwrap().insert(
+                    "supplied_ticket_matches_device".into(),
+                    JsonValue::Bool(true),
+                );
+            }
             plan.as_object_mut()
                 .unwrap()
                 .insert("storage_projection".into(), projection);
@@ -1513,14 +1532,25 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
         .as_deref()
         .map(read_stage_ticket)
         .transpose()?;
+    // Only a real inspection or a layout rehearsal can enter the measured
+    // ticket path. A saved report can never supply the live device identity.
+    let live = facts.boot_sfr_match() == Some(true);
+    let measured = live || args.layout_from.is_some();
     let checked_signer = match args.signer_sha256.as_ref() {
-        Some(pin) => {
+        pin if pin.is_some() || (measured && apticket_bytes.is_some()) => {
             let Some(bytes) = apticket_bytes.as_deref() else {
                 refuse!("a pinned signer requires --apticket")
             };
-            Some(image4::signature::check(bytes, Some(pin))?)
+            let signer = image4::signature::check(bytes, pin)?;
+            if measured && !image4::signature::is_pinned(&signer) {
+                refuse!("unrecognized signing certificate for a measured J313 ticket");
+            }
+            if live {
+                layout::refuse_installed_ticket(&facts, &sha384(bytes))?;
+            }
+            Some(signer)
         }
-        None => None,
+        _ => None,
     };
     let parsed_ticket = apticket_bytes
         .as_deref()
@@ -2173,6 +2203,19 @@ fn build_plan_json(prep: &PreparedStage, receipts: &[(String, String, usize)]) -
     );
     if let Some(hash) = prep.checked_signer {
         root.insert("checked_signer_sha256".into(), JsonValue::Str(hex(&hash)));
+        if let Some(ticket) = prep.apticket_bytes.as_deref()
+            && image4::signature::is_pinned(&hash)
+        {
+            root.insert(
+                "supplied_ticket_sha256".into(),
+                JsonValue::Str(hex(&sha256(ticket))),
+            );
+            root.insert(
+                "supplied_ticket_bytes".into(),
+                JsonValue::Int(ticket.len() as i64),
+            );
+            root.insert("nonce_freshness_verified".into(), JsonValue::Bool(false));
+        }
     }
     root.insert("apple_signature_verified".into(), JsonValue::Bool(false));
     root.insert("installation_authorized".into(), JsonValue::Bool(false));

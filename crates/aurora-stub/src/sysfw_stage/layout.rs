@@ -93,7 +93,6 @@ pub(crate) fn project(layout: &J, plan: &J) -> Result<J> {
         || string(plan, "board_id")? != "0x26"
         || string(plan, "chip_id")? != "0x8103"
         || string(plan, "security_domain")? != "0x1"
-        || field(plan, "ticket_digests_checked")? != &J::Bool(false)
     {
         refuse!("J313 layout disagrees with candidate identity or firmware version");
     }
@@ -112,6 +111,17 @@ pub(crate) fn project(layout: &J, plan: &J) -> Result<J> {
     {
         refuse!("invalid J313 layout sizes or counters");
     }
+    // NOR retains the measured IM4R overhead. A supplied ticket gives
+    // exact EAN sizes, while the NOR estimate still excludes any change
+    // in the restore record or length encoding of the outer sequence.
+    let (overhead, ticket) = if let Some(supplied) = supplied_ticket(plan)? {
+        let Some(base) = overhead.checked_sub(2 * encoded(ticket)) else {
+            refuse!("invalid NOR ticket overhead")
+        };
+        (base + 2 * encoded(supplied), supplied)
+    } else {
+        (overhead, ticket)
+    };
     let groups = field(layout, "ean")?;
     keys(groups, &["ifw1", "ifw2", "nefw"])?;
     let keep = string(layout, "matched_ifw")?;
@@ -335,7 +345,9 @@ fn from_report(report: &J, plan: &J, require_candidate: bool) -> Result<(J, J)> 
     ) {
         (Some("upgrade"), Some(6)) => {
             let candidate = field(report, "candidate")?;
-            if report.get("hardware_writes") != Some(&J::Bool(false))
+            if (supplied_ticket(plan)?.is_some()
+                && candidate.get("supplied_ticket_matches_device") != Some(&J::Bool(true)))
+                || report.get("hardware_writes") != Some(&J::Bool(false))
                 || candidate.get("storage_projection") != Some(&projection)
                 || !nor::check_model(candidate)?
                 || candidate.get("installed") != layout.get("sfr_version")
@@ -358,13 +370,19 @@ fn from_report(report: &J, plan: &J, require_candidate: bool) -> Result<(J, J)> 
                 "declared_boot_paths",
                 "unselected_manifest_keys",
                 "target_floor",
+                "ticket_digests_checked",
+                "checked_signer_sha256",
+                "supplied_ticket_sha256",
+                "supplied_ticket_bytes",
+                "nonce_freshness_verified",
             ] {
                 if plan.get(k) != candidate.get(k) {
                     refuse!("preview disagrees with staging {k}")
                 }
             }
         }
-        (Some("status"), Some(0 | 3)) if !require_candidate => {}
+        (Some("status"), Some(0 | 3)) if !require_candidate && supplied_ticket(plan)?.is_none() => {
+        }
         _ => refuse!("expected a live J313 read-only report, with an upgrade preview for staging"),
     }
     Ok((layout.clone(), projection))
@@ -376,6 +394,9 @@ pub(super) fn bind(prep: &mut PreparedStage, path: &Path) -> Result<()> {
     // Geometry is fixed by the compiled-in profile. No imported address
     // or file name can become an output path or a device destination.
     nor::check_size(true, 0, &prep.components)?;
+    if prep.personalized {
+        assemble(prep, &measured.1)?;
+    }
     prep.nor_regions = J313_REGIONS.to_vec();
     prep.measured = Some(measured);
     Ok(())
@@ -406,6 +427,11 @@ pub(crate) fn compare(plan: &J, path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+mod ticket;
+pub(crate) use ticket::rebuild_ean;
+use ticket::supplied_ticket;
+pub(super) use ticket::{assemble, check_ticket_receipt, refuse_installed_ticket};
 
 #[cfg(test)]
 mod tests;

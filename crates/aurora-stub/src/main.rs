@@ -182,6 +182,8 @@ commands:
   sysfw upgrade     report readiness only. Live installation is disabled (exit 6)
       --dry-run --ipsw <file>  check local payloads against this Mac's --isc
       --reference-ipsw <file>  first verify this boot using the installed release
+      --apticket <file>        check a supplied candidate ticket against this Mac
+                               with --inspect-nor and --include-fud or --include-peripherals
                                (requires --inspect-nor and a local candidate)
       --include-fud            also check Update IM4Ps marked IsFUDFirmware
                                (download, upgrade --dry-run, verify and stage)
@@ -235,7 +237,7 @@ commands:
       --target <version>       target macOS floor (default 27.2)
       --current <version>      additional downgrade check, never proof of boot
       --layout-from <json>     use a J313 upgrade preview for sizing and order
-                               (local IPSW, --current, no ticket or fixture inputs)
+                               (local IPSW, --current, no fixture inputs)
       --device-class <class>   offline BuildManifest DeviceClass (when --isc absent)
       --board-id <hex>         offline BuildManifest ApBoardID (with --chip-id)
       --chip-id <hex>          offline BuildManifest ApChipID (with --board-id)

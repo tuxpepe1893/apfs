@@ -120,7 +120,21 @@ pub(crate) fn against_ipsw(
         refuse!("inconsistent staging storage backend");
     }
     if personalized {
-        if let Some(layout) = plan.get("ean_plan") {
+        if plan.get("reported_layout").is_some() {
+            for k in [
+                "supplied_ticket_bytes",
+                "supplied_ticket_sha256",
+                "nonce_freshness_verified",
+            ] {
+                if expected.get(k) != plan.get(k) {
+                    refuse!("supplied ticket differs from the measured bundle")
+                }
+            }
+            let Some(projection) = plan.get("storage_projection") else {
+                refuse!("missing J313 projection")
+            };
+            stage::layout::assemble(&mut prep, projection)?;
+        } else if let Some(layout) = plan.get("ean_plan") {
             prep.ean_ifw_bundle = ean(
                 root,
                 &prep,

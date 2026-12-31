@@ -365,6 +365,7 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
     let ean = flag(fixtures, "ean_staged")?;
     let swapped = flag(fixtures, "ean_keys_swapped")?;
     let ean_plan = plan.get("ean_plan");
+    let has_bundles = ean_plan.is_some() || plan.get("reported_layout").is_some();
     if ((isc || ean) && !personalized)
         || (ean && ean_plan.is_none())
         || (swapped
@@ -483,11 +484,11 @@ fn planned_files(plan: &JsonValue) -> Result<BTreeSet<String>> {
                 "sfr-proposed/sep-patches.img4",
             ),
             (
-                ean_plan.is_some() && has(ComponentRole::EanFirmware),
+                has_bundles && has(ComponentRole::EanFirmware),
                 "ean/ifw-bundle.bin",
             ),
             (
-                ean_plan.is_some() && has(ComponentRole::EanNonEssential),
+                has_bundles && has(ComponentRole::EanNonEssential),
                 "ean/nefw-bundle.bin",
             ),
             (plan.get("nand_snapshot").is_some(), "nand/fw-payload.bin"),
@@ -634,6 +635,9 @@ pub fn verify(root: &Path) -> Result<JsonValue> {
             .take(super::MAX_TICKET_BYTES + 1)
             .read_to_end(&mut ticket)?;
         crate::image4::signature::check(&ticket, Some(&pin))?;
+        if plan.get("reported_layout").is_some() {
+            super::layout::check_ticket_receipt(&plan, &ticket)?;
+        }
     }
     Ok(plan)
 }
