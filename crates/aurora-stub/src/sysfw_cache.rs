@@ -39,6 +39,16 @@ pub fn download(
     download_with(&Curl, dir, release, expected_sha256, offline, validate)
 }
 
+// A concurrent fork can hold a reference to the locked open file
+// description until exec. Release the lock explicitly on every return so
+// an immediate retry never depends on the child being scheduled.
+struct CacheLock<'a>(&'a File);
+impl Drop for CacheLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn download_with(
     client: &impl Transport,
     dir: &Path,
@@ -76,6 +86,8 @@ fn download_with(
     }
     lock.try_lock()
         .map_err(|e| Error::Refused(format!("cannot lock IPSW cache {}: {e}", dir.display())))?;
+
+    let _guard = CacheLock(&lock);
 
     // Linux procfs anchors each access to the locked directory. Darwin
     // exposes descriptors as /dev/fd/N but cannot resolve children under them.
@@ -732,11 +744,27 @@ mod tests {
     }
 
     #[test]
+    fn retry_does_not_depend_on_an_inherited_descriptor_closing() {
+        let dir = Temp::new();
+        let lock = File::open(&dir.0).unwrap();
+        lock.try_lock().unwrap();
+        let guard = CacheLock(&lock);
+        let inherited = lock.try_clone().unwrap();
+        let retry = File::open(&dir.0).unwrap();
+        assert!(retry.try_lock().is_err());
+        drop(guard);
+        drop(lock);
+        retry.try_lock().unwrap();
+        drop(inherited);
+    }
+
+    #[test]
     fn no_shared_cache_alias_or_concurrent_mutation() {
         let dir = Temp::new();
         let lock = File::open(&dir.0).unwrap();
         lock.try_lock().unwrap();
         assert!(fetch(&dir.0, "", false).is_err());
+        lock.unlock().unwrap();
         drop(lock);
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(fetch(&dir.0, "", false).is_err());
