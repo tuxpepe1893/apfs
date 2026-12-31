@@ -106,10 +106,18 @@ def libraries(paths):
     for path in paths:
         result = subprocess.run(["ldd", path], capture_output=True, text=True)
         for line in result.stdout.splitlines():
-            m = re.search(r"(/\S+)", line.split("=>")[-1])
+            # On merged-/usr distributions ldd can print the ELF interpreter
+            # as /lib/ld-... => /usr/lib/ld-... . The kernel uses the former
+            # literal PT_INTERP path before any guest userspace can run.
+            requested, _, resolved = line.rpartition("=>")
+            m = re.search(r"(/\S+)", resolved)
             if m and os.path.exists(m.group(1)):
                 out.add(os.path.realpath(m.group(1)))
                 out.add(m.group(1))
+                alias = requested.strip()
+                if (os.path.isabs(alias) and os.path.isfile(alias)
+                        and os.path.samefile(alias, m.group(1))):
+                    out.add(alias)
     return sorted(out)
 
 
