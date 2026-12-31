@@ -22,7 +22,7 @@ final exit code is 6. Inspect the output directory even on failure.
 
 Identify the iBoot System Container and whole internal disk with
 `lsblk -o NAME,SIZE,PARTLABEL`. Run as an ordinary user with Bash, jq,
-util-linux, curl, OpenSSL and noninteractive sudo for the two read-only
+util-linux, curl, OpenSSL and noninteractive sudo for the read-only
 hardware checks. Use a trusted build. Choose a private cache and a new output
 directory on a filesystem with space for the full image.
 
@@ -62,6 +62,26 @@ ticket bindings and byte-for-byte reconstruction of both IFW bundles and
 NEFW. NOR and EAN generations can differ. Neither a matching ticket nor a
 larger generation proves physical selection. The header integrity field,
 Apple signature, freshness and fallback boot remain unverified.
+
+An optional eighth script argument names a **local IPSW for the installed
+release**. Alternatively, compare a release independently with
+
+```sh
+sudo aurora-stub sysfw verify --inspect-nor --isc "$ISC" --disk "$DISK" \
+    --target 27.2.1 --build 26B131 --include-fud --offline --ipsw "$REFERENCE" --json
+```
+
+The archive must include the exact installed Update identity, selected IM4Ps
+and all three metadata files. The comparison requires each payload digest in
+the installed ticket, matching iBoot1 and byte-identical SFR metadata. It
+reconstructs the matching IFW, NEFW and SEP files in memory, using this
+release's ticket and the installed object order and generations, and compares
+their SHA-384 digests with those of the installed files. This does not export
+the ticket or reuse it for an update. A successful comparison appears under
+`reference`. The overall exit can still be 4 when the running system reports
+only a major and minor version. For a newer build, the preview instead
+lists unchanged, different and unbound tags relative to the installed ticket.
+The older ticket cannot authorize changed payloads.
 
 The hardware script enables `--include-fud` for download, upgrade preview and
 staging. This adds non-restore IM4Ps under `Firmware/` marked
@@ -238,7 +258,10 @@ aurora-stub sysfw stage --offline --ipsw "$IPSW" --apticket "$TICKET" \
 Only the copies in `fixtures/` are edited. iSCPreboot staging creates
 `SFR/proposed` in one APFS transaction and reads back the files. EAN staging
 requires a valid directory and CRCs, one slot matching the recorded ticket,
-valid generations and room for the replacements. It reads the new data back
+valid generations and room for the replacements. For a multi-object
+replacement the tool reads the existing bundle order from the copy. A list of
+dictionary keys in BuildManifest does not reliably preserve that order.
+Unknown positions or changed membership stop staging. It reads the new data back
 before changing the copied header and rechecks the preserved slot.
 `--swap-ean` exchanges slot keys on the copy when required by the plan.
 

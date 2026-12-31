@@ -5,7 +5,7 @@
 use super::{Facts, NorRegion};
 use crate::error::{Error, Result, refuse};
 use crate::hash::sha384;
-use crate::image4::{Img4, Manifest};
+use crate::image4::{Img4, Manifest, stitch_img4};
 use crate::json::Value as J;
 use crate::sysfw_stage as stage;
 use std::collections::BTreeMap;
@@ -27,7 +27,24 @@ struct Record {
 
 pub(crate) struct Report {
     records: [Record; 2],
-    ean: BTreeMap<String, Vec<String>>,
+    ean: BTreeMap<String, EanObservation>,
+    baseline: Baseline,
+}
+
+pub(crate) struct EanObservation {
+    pub(crate) tags: Vec<String>,
+    generation: u32,
+    digest: [u8; 48],
+}
+
+// Keep the installed ticket in memory for exact-release reconstruction.
+// No raw hardware objects or device properties enter the report.
+#[derive(Default)]
+struct Baseline {
+    digests: BTreeMap<String, [u8; 48]>,
+    ticket: Vec<u8>,
+    sep_digest: Option<[u8; 48]>,
+    metadata: BTreeMap<String, [u8; 48]>,
 }
 
 impl Report {
@@ -49,7 +66,7 @@ impl Report {
         }
         println!(
             "  Checked SFR SEP and {} EAN payloads against installed tickets",
-            self.ean.values().map(Vec::len).sum::<usize>()
+            self.ean.values().map(|v| v.tags.len()).sum::<usize>()
         );
         println!("  Physical selection and header integrity remain unknown.");
     }
@@ -79,7 +96,7 @@ impl Report {
                         .map(|(key, tags)| {
                             (
                                 key.clone(),
-                                J::Array(tags.iter().cloned().map(J::Str).collect()),
+                                J::Array(tags.tags.iter().cloned().map(J::Str).collect()),
                             )
                         })
                         .collect(),
@@ -273,9 +290,13 @@ pub(crate) fn inspect(f: &Facts, isc: &std::path::Path) -> Result<Report> {
         refuse!("NOR directory changed during read");
     }
     let records = decode(&data, f)?;
-    check_sep(f, isc)?;
+    let baseline = check_sep(f, isc)?;
     let ean = check_ean(f)?;
-    Ok(Report { records, ean })
+    Ok(Report {
+        records,
+        ean,
+        baseline,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -301,12 +322,12 @@ fn check_payload(img: &Img4<'_>, ticket: &Manifest) -> Result<String> {
     Ok(tag.to_string())
 }
 
-fn check_sep(f: &Facts, isc: &std::path::Path) -> Result<()> {
+fn check_sep(f: &Facts, isc: &std::path::Path) -> Result<Baseline> {
     use crate::stub;
     use apfuse_core::volume::VolumeRole;
     use apfuse_fs::{Container, Volume};
     let cx = std::sync::Arc::new(Container::open(stub::open_device(isc, false)?)?);
-    let mut found = false;
+    let mut found = None;
     for (_, oid) in cx.volume_slots() {
         let sb = Volume::superblock_of(&cx, oid, cx.xid())?;
         if sb.role() != VolumeRole::PREBOOT || sb.name() != b"iSCPreboot" {
@@ -318,21 +339,39 @@ fn check_sep(f: &Facts, isc: &std::path::Path) -> Result<()> {
         };
         let bytes = stub::read(&vol, &node, 32 << 20)?;
         let img = Img4::parse(&bytes)?;
-        if found
+        let ticket = check_ticket(f, img.im4m)?;
+        if found.is_some()
             || Some(sha384(img.im4m)) != f.sfr_ticket_sha384
-            || check_payload(&img, &check_ticket(f, img.im4m)?)? != "sepi"
+            || check_payload(&img, &ticket)? != "sepi"
         {
             refuse!("ambiguous or mismatched SFR SEP");
         }
-        found = true;
+        let mut baseline = Baseline {
+            ticket: img.im4m.to_vec(),
+            sep_digest: Some(sha384(&bytes)),
+            ..Baseline::default()
+        };
+        for tag in ticket.objects.keys() {
+            if let Some(digest) = ticket.digest(tag).and_then(|d| d.try_into().ok()) {
+                baseline.digests.insert(tag.clone(), digest);
+            }
+        }
+        for name in [
+            "SystemVersion.plist",
+            "RestoreVersion.plist",
+            "bootcaches.plist",
+        ] {
+            if let Some(node) = stub::find(&vol, &format!("SFR/current/{name}"))? {
+                let raw = stub::read(&vol, &node, 1 << 20)?;
+                baseline.metadata.insert(name.to_owned(), sha384(&raw));
+            }
+        }
+        found = Some(baseline);
     }
-    if !found {
-        refuse!("missing iSCPreboot")
-    }
-    Ok(())
+    found.ok_or_else(|| Error::Refused("missing iSCPreboot".into()))
 }
 
-fn decode_ean(bytes: &[u8], digest: &[u8; 48]) -> Result<Vec<String>> {
+pub(crate) fn decode_ean(bytes: &[u8], digest: &[u8; 48]) -> Result<EanObservation> {
     let header = stage::parse_ean_inner_header(bytes)
         .ok_or_else(|| Error::Refused("invalid EAN firmware bundle".into()))?;
     if header.boot_manifest_hash != digest.as_slice() {
@@ -362,11 +401,15 @@ fn decode_ean(bytes: &[u8], digest: &[u8; 48]) -> Result<Vec<String>> {
     {
         refuse!("EAN bundle failed byte-for-byte round trip");
     }
-    Ok(tags)
+    Ok(EanObservation {
+        tags,
+        generation: header.generation,
+        digest: sha384(bytes),
+    })
 }
 
 #[cfg(target_os = "linux")]
-fn check_ean(f: &Facts) -> Result<BTreeMap<String, Vec<String>>> {
+fn check_ean(f: &Facts) -> Result<BTreeMap<String, EanObservation>> {
     use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
     use std::path::Path;
     let (Some(name), Some(summary), Some(current)) =
@@ -419,16 +462,81 @@ fn check_ean(f: &Facts) -> Result<BTreeMap<String, Vec<String>>> {
 }
 
 impl Report {
+    /// Compare files for the exact same release with the installed ticket.
+    /// One tag may have a ticket binding but no observed storage location.
+    pub(crate) fn reference(
+        &self,
+        components: &[stage::VerifiedComponent],
+        files: &BTreeMap<&str, Vec<u8>>,
+    ) -> Result<J> {
+        use stage::ComponentRole as Role;
+        let mut result = self.compare(components, true)?;
+        let mut identical = BTreeMap::new();
+        for (name, bytes) in files {
+            if self.baseline.metadata.get(*name) != Some(&sha384(bytes)) {
+                refuse!("reference metadata differs from SFR/current for {name}");
+            }
+            identical.insert(name.to_string(), J::Bool(true));
+        }
+        let current = self.current()?;
+        let mut rebuilt = Vec::new();
+        let ticket = self.baseline.ticket.as_slice();
+        let digest = sha384(ticket);
+        // Only the ticket-bound bytes for this exact release reach here.
+        // Rebuild in RAM and compare with the whole installed bundle,
+        // including the intermediate IMG4 wrappers, header and end padding.
+        for (key, role) in [
+            (current.ean_key.as_str(), Role::EanFirmware),
+            ("nefw", Role::EanNonEssential),
+        ] {
+            let observed = &self.ean[key];
+            let mut images = BTreeMap::new();
+            for c in components.iter().filter(|c| c.role == role) {
+                let tag = stage::tag_name(c)?;
+                images.insert(tag, stitch_img4(&c.raw_bytes, ticket)?);
+            }
+            let objects = stage::ordered_ean(
+                &observed.tags,
+                images.iter().map(|(k, v)| (*k, v.as_slice())),
+            )?;
+            let bytes = stage::build_ean_inner_bundle(observed.generation, &digest, &objects)?;
+            if sha384(&bytes) != observed.digest {
+                refuse!("IPSW reconstruction disagrees with the installed {key} bundle");
+            }
+            rebuilt.push(J::Str(key.into()));
+        }
+        let sep = components
+            .iter()
+            .find(|c| c.tag == Some(*b"sepi"))
+            .ok_or_else(|| Error::Refused("missing reference SEP firmware".into()))?;
+        let expected = stitch_img4(&sep.raw_bytes, ticket)?;
+        if Some(sha384(&expected)) != self.baseline.sep_digest {
+            refuse!("IPSW reconstruction disagrees with the installed SEP IMG4");
+        }
+        rebuilt.push(J::Str("sfr-sep".into()));
+        let out = result.as_object_mut().unwrap();
+        out.insert("identical_sfr_metadata".into(), J::Object(identical));
+        out.insert("reconstructed".into(), J::Array(rebuilt));
+        Ok(result)
+    }
+
+    fn current(&self) -> Result<&Record> {
+        self.records
+            .iter()
+            .find(|r| r.matches_sfr)
+            .ok_or_else(|| Error::Refused("no SFR-matching NOR record".into()))
+    }
+
     /// Match tags against the installed layout. Do not infer NOR placement
     /// from the primary role. That also selects DeviceTree, iBoot and iBootData.
     pub(crate) fn candidate(&self, components: &[stage::VerifiedComponent]) -> Result<J> {
+        self.compare(components, false)
+    }
+
+    fn compare(&self, components: &[stage::VerifiedComponent], exact: bool) -> Result<J> {
         use stage::ComponentRole as Role;
         use std::collections::BTreeSet;
-        let current = self
-            .records
-            .iter()
-            .find(|r| r.matches_sfr)
-            .ok_or_else(|| Error::Refused("no SFR-matching NOR record".into()))?;
+        let current = self.current()?;
         let mut expected = BTreeMap::from([
             ("illb", ("nor", Role::PrimaryBoot)),
             ("ansf", ("nor", Role::PrimaryBoot)),
@@ -441,7 +549,7 @@ impl Report {
             let Some(tags) = self.ean.get(key) else {
                 refuse!("no installed {key} payloads")
             };
-            for tag in tags {
+            for tag in &tags.tags {
                 if expected.insert(tag.as_str(), (group, role)).is_some() {
                     refuse!("conflicting installed tag {tag}")
                 }
@@ -450,16 +558,24 @@ impl Report {
         let mut seen = BTreeSet::new();
         let mut unmapped = Vec::new();
         let mut groups: BTreeMap<String, J> = BTreeMap::new();
+        let mut same = Vec::new();
+        let mut different = Vec::new();
+        let mut unsigned = Vec::new();
         let mut nor_bytes = 0usize;
         for c in components {
-            let tag = c
-                .tag
-                .as_ref()
-                .and_then(|t| std::str::from_utf8(t).ok())
-                .ok_or_else(|| Error::Refused("missing candidate tag".into()))?;
+            let tag = stage::tag_name(c)?;
             if !seen.insert(tag) {
                 refuse!("duplicate candidate tag {tag}")
             }
+            let list = match self.baseline.digests.get(tag) {
+                Some(digest) if *digest == sha384(&c.raw_bytes) => &mut same,
+                _ if exact => {
+                    refuse!("reference release does not match the current ticket for {tag}")
+                }
+                Some(_) => &mut different,
+                None => &mut unsigned,
+            };
+            list.push(J::Str(tag.to_owned()));
             let Some((group, role)) = expected.remove(tag) else {
                 unmapped.push(J::Str(tag.into()));
                 continue;
@@ -482,6 +598,9 @@ impl Report {
         }
         Ok(J::Object(BTreeMap::from([
             ("observed_groups".into(), J::Object(groups)),
+            ("matches_current_ticket".into(), J::Array(same)),
+            ("differs_from_current_ticket".into(), J::Array(different)),
+            ("missing_current_digest".into(), J::Array(unsigned)),
             ("unmapped_tags".into(), J::Array(unmapped)),
             ("nor_raw_bytes".into(), J::Int(nor_bytes as i64)),
             (

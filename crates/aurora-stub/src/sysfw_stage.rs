@@ -296,6 +296,73 @@ fn read_ean_inner_header(
     })
 }
 
+pub(crate) fn tag_name(component: &VerifiedComponent) -> Result<&str> {
+    component
+        .tag
+        .as_ref()
+        .and_then(|tag| std::str::from_utf8(tag).ok())
+        .ok_or_else(|| crate::Error::Refused("missing IM4P tag".into()))
+}
+
+/// A BuildManifest dictionary has no reliable storage order. Use the order
+/// read from the SFR-matching bundle and reject any change in membership.
+pub(crate) fn ordered_ean<'a>(
+    order: &[String],
+    images: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<Vec<&'a [u8]>> {
+    let mut by_tag = BTreeMap::new();
+    for (tag, image) in images {
+        if by_tag.insert(tag, image).is_some() {
+            refuse!("duplicate EAN object {tag}");
+        }
+    }
+    let mut result = Vec::new();
+    for tag in order {
+        let Some(bytes) = by_tag.remove(tag.as_str()) else {
+            refuse!("missing or duplicate EAN object in observed layout: {tag}");
+        };
+        result.push(bytes);
+    }
+    if !by_tag.is_empty() {
+        refuse!("additional EAN objects without an observed position");
+    }
+    Ok(result)
+}
+
+fn ordered_fixture_ean<'a>(
+    components: &'a [VerifiedComponent],
+    role: ComponentRole,
+    key: &str,
+    (path, summary, hash): (&Path, &EanSummary, &[u8; 48]),
+) -> Result<Vec<&'a [u8]>> {
+    let mut objects = Vec::new();
+    for c in components.iter().filter(|c| c.role == role) {
+        let Some(img) = c.stitched_img4.as_deref() else {
+            refuse!("missing personalized EAN object")
+        };
+        objects.push((tag_name(c)?, img));
+    }
+    if objects.len() <= 1 {
+        return Ok(objects.into_iter().map(|(_, v)| v).collect());
+    }
+    let Some(entry) = summary.entries.iter().find(|e| e.key == key) else {
+        refuse!("no installed {key} layout for multi-object staging");
+    };
+    if entry.size > 32 << 20 {
+        refuse!("EAN {key} bundle exceeds the inspection limit");
+    }
+    let mut file = open_ean_fixture(path, false)?;
+    checked_ean_header(&mut file, summary)?;
+    let mut raw = vec![0; entry.size as usize];
+    file.seek(SeekFrom::Start(entry.offset.into()))?;
+    file.read_exact(&mut raw)?;
+    if crc32(0, &raw) != entry.payload_crc {
+        refuse!("EAN {key} changed after planning");
+    }
+    let observed = sysfw::nor::decode_ean(&raw, hash)?;
+    ordered_ean(&observed.tags, objects.into_iter())
+}
+
 /// Build an EAN v1 inner bundle (`ifw1`/`ifw2` or `nefw`):
 /// 32-byte header + boot-manifest hash + concatenated IMG4 payloads, zero-padded
 /// to a 4 KiB boundary.
@@ -1119,6 +1186,48 @@ pub fn prepare_stage(args: &StageArgs) -> Result<PreparedStage> {
     prepare_with_facts(args, facts)
 }
 
+/// Match the exact installed release to independently read IPSW members.
+/// No use of the current ticket to prepare or sign a different build.
+pub(super) fn verify_installed(
+    facts: &Facts,
+    path: &str,
+    wanted: (&str, &str),
+    nor: &sysfw::nor::Report,
+    include_fud: bool,
+) -> Result<JsonValue> {
+    require_regular_file(Path::new(path), "--ipsw")?;
+    if !facts
+        .sfr
+        .as_ref()
+        .is_some_and(|v| (v.version.as_str(), v.build.as_str()) == wanted)
+    {
+        refuse!("reference requires the installed SFR version and build");
+    }
+    let prep = prepare_with_facts(
+        &StageArgs {
+            ipsw: path.into(),
+            target: Some(wanted.0.into()),
+            allow_same_version: true,
+            include_fud,
+            ..StageArgs::default()
+        },
+        facts.clone(),
+    )?;
+    if (prep.ipsw_version.as_str(), prep.ipsw_build.as_str()) != wanted {
+        refuse!("reference IPSW does not match the exact installed release");
+    }
+    let Some(metadata) = &prep.metadata else {
+        refuse!("reference IPSW must include the complete release metadata");
+    };
+    let plan = build_plan_json(&prep, &[]);
+    if plan.str_field("expected_iboot").is_none()
+        || plan.str_field("expected_iboot") != facts.chosen_iboot1.as_deref()
+    {
+        refuse!("reference LLB disagrees with running iBoot1");
+    }
+    nor.reference(&prep.components, &metadata.files)
+}
+
 /// Verify a local candidate against a read-only inventory. This path cannot
 /// take a ticket, publish a bundle, or open an inventory source for writing.
 pub(super) fn preview_upgrade(
@@ -1354,30 +1463,31 @@ fn prepare_with_facts(args: &StageArgs, facts: Facts) -> Result<PreparedStage> {
     let mut nor_regions = Vec::new();
 
     if let (Some(bmh), Some(plan)) = (&boot_manifest_hash, &ean_slot_plan) {
-        let ifw_objs: Vec<&[u8]> = components
-            .iter()
-            .filter(|c| c.role == ComponentRole::EanFirmware)
-            .filter_map(|c| c.stitched_img4.as_deref())
-            .collect();
-        if !ifw_objs.is_empty() {
-            ean_ifw_bundle = Some(build_ean_inner_bundle(
-                plan.next_ifw_generation,
-                bmh,
-                &ifw_objs,
-            )?);
-        }
-        let nefw_objs: Vec<&[u8]> = components
-            .iter()
-            .filter(|c| c.role == ComponentRole::EanNonEssential)
-            .filter_map(|c| c.stitched_img4.as_deref())
-            .collect();
-        if !nefw_objs.is_empty() {
-            ean_nefw_bundle = Some(build_ean_inner_bundle(
-                plan.next_nefw_generation,
-                bmh,
-                &nefw_objs,
-            )?);
-        }
+        let layout = match (
+            args.ean.as_deref(),
+            facts.ean_summary.as_ref(),
+            facts.sfr_ticket_sha384.as_ref(),
+        ) {
+            (Some(path), Some(summary), Some(hash)) => (path, summary, hash),
+            _ => refuse!("missing installed EAN layout"),
+        };
+        let bundle = |key: &str, role, generation| -> Result<Option<Vec<u8>>> {
+            let objects = ordered_fixture_ean(&components, role, key, layout)?;
+            if objects.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(build_ean_inner_bundle(generation, bmh, &objects)?))
+        };
+        ean_ifw_bundle = bundle(
+            &plan.preserve_key,
+            ComponentRole::EanFirmware,
+            plan.next_ifw_generation,
+        )?;
+        ean_nefw_bundle = bundle(
+            "nefw",
+            ComponentRole::EanNonEssential,
+            plan.next_nefw_generation,
+        )?;
     }
 
     if let Some(adt) = &facts.adt_storage {

@@ -4,8 +4,8 @@
 # after a complete rehearsal so callers cannot count this as installation.
 set -euo pipefail
 umask 077
-if [[ $# != 7 || $EUID == 0 ]]; then
-    echo "Run as an ordinary user: $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY" >&2
+if [[ ( $# != 7 && $# != 8 ) || $EUID == 0 ]]; then
+    echo "Run as an ordinary user: $0 CLI ISC DISK VERSION BUILD CACHE NEW_DIRECTORY [INSTALLED_IPSW]" >&2
     exit 2
 fi
 cli=$(realpath -e -- "$1")
@@ -20,7 +20,7 @@ out=$(realpath -m -- "$7")
 mkdir -m 700 -- "$out"
 trap 'echo "Preflight stopped. Inspect the partial results in $out" >&2' ERR
 
-# Use sudo for the two read-only device inspections only. Keep the network
+# Use sudo for the read-only device inspections only. Keep the network
 # transfer, cache and rehearsal under the calling account.
 live=(sudo -n -- "$cli" sysfw)
 inputs=(--isc "$isc" --disk "$disk" --inspect-nor --target "$version" --json)
@@ -43,6 +43,26 @@ jq -e '.health.source == "live" and .recovery_container == true and .pending == 
 board=$(jq -er '.board_id' "$out/before.json")
 chip=$(jq -er '.chip_id' "$out/before.json")
 current=$(jq -er '.sfr_current.version' "$out/before.json")
+if (( $# == 8 )); then
+    reference=$(realpath -e -- "$8")
+    installed_build=$(jq -er '.sfr_current.build' "$out/before.json")
+    [[ -f $reference ]]
+    rc=0
+    "${live[@]}" verify --isc "$isc" --disk "$disk" --inspect-nor --offline --include-fud \
+        --target "$current" --build "$installed_build" --ipsw "$reference" --json \
+        >"$out/reference.json" || rc=$?
+    [[ $rc == 0 || $rc == 4 ]]
+    jq -es --argjson code "$rc" '
+        . as [$before,$ref] | $ref.exit_code == $code and
+        $ref.sfr_current == $before.sfr_current and $ref.nor_inspection == $before.nor_inspection and
+        $ref.installation_authorized == false and $ref.live_commit_ready == false and
+        ($ref.reference.reconstructed|length) == 3 and
+        ($ref.reference.identical_sfr_metadata|length) == 3 and
+        all($ref.reference.identical_sfr_metadata[]; . == true) and
+        $ref.reference.differs_from_current_ticket == [] and $ref.reference.missing_current_digest == []
+    ' "$out/before.json" "$out/reference.json" >/dev/null
+    echo "Verified installed IFW, NEFW, SEP and SFR metadata against $current ($installed_build)"
+fi
 identity=(--include-fud --board-id "$board" --chip-id "$chip" --current "$current" --target "$version")
 echo "Checking Apple restore image for $version ($build) from $current"
 expect 0 "$out/download.json" "$cli" sysfw download "${identity[@]}" --build "$build" --cache-dir "$cache" --json

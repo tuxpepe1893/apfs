@@ -105,6 +105,9 @@ pub fn options(action: &str) -> &'static [&'static str] {
         ],
         "verify" => &[
             "--inspect-nor",
+            "--ipsw",
+            "--include-fud",
+            "--offline",
             "--json",
             "--target",
             "--build",
@@ -692,6 +695,14 @@ pub fn run(a: Args) -> Result<u8> {
             "--inspect-nor requires live --isc and --disk, and --dry-run for upgrade",
         ));
     }
+    if action == "verify"
+        && (a.ipsw.is_some() || a.include_fud || a.offline)
+        && (!a.inspect_nor || a.ipsw.as_deref().is_none_or(|p| p.contains("://")))
+    {
+        return Err(usage(
+            "reference verification needs --inspect-nor and a local --ipsw",
+        ));
+    }
     if let Some(path) = &a.bundle {
         return inspect_bundle(&a, action, path);
     }
@@ -795,6 +806,13 @@ pub fn run(a: Args) -> Result<u8> {
         }
     }
     if action == "verify" {
+        if let (Some(path), Some(nor), Some(wanted)) = (a.ipsw.as_deref(), nor.as_ref(), wanted) {
+            let reference = stage::verify_installed(&f, path, wanted, nor, a.include_fud)?;
+            if !a.json {
+                println!("  Reference comparison\n{}", reference.to_pretty_string());
+            }
+            root.insert("reference".into(), reference);
+        }
         root.insert("expected_iboot".into(), text(a.expected_iboot.as_deref()));
         if !a.json {
             println!("Exact requested release check  {verdict:?}");

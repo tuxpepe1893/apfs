@@ -182,12 +182,13 @@ commands:
   sysfw upgrade     report readiness only. Live installation is disabled (exit 6)
       --dry-run --ipsw <file>  check local payloads against this Mac's --isc
       --include-fud            also check Update IM4Ps marked IsFUDFirmware
-                               (download, upgrade --dry-run and stage)
+                               (download, upgrade --dry-run, verify and stage)
       --inspect-nor            cross-check live SPI NOR, SFR and EAN read only
                                (also available for status and verify)
       --target <v> --build <b> require this exact release for the candidate
   sysfw verify      check --target <version> --build <build> against SFR and boot
                     evidence, or recheck a rehearsal with --bundle <directory>
+      --inspect-nor --ipsw <file>  compare matching release with the installed ticket
       --expected-iboot <text>  require the exact running iBoot1 version
   sysfw history     report current/fallback/proposed records or a saved --bundle
   sysfw recover     check an offline --bundle and report safe next steps, read only

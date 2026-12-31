@@ -119,6 +119,8 @@ check_json 3 '.route == "macos-update" and .verdict == "below" and (.steps | len
     plan "${snapshot[@]}" --route macos-update --target 27.3.1 --offline
 # A matching iBoot and /chosen cannot establish an exact build without SFR.
 observed=(verify "${snapshot[@]}" --target 27.2 --build 26B123)
+check_json 2 '.action == "error" and (.error | contains("--inspect-nor"))' \
+    "${observed[@]}" --ipsw "$ipsw" --offline
 check_json 4 '.verdict == "unknown" and .health.source == "fixture" and
     .health.checks.iboot1.status == "pass" and .health.checks.sfr_build.status == "unknown"' \
     "${observed[@]}" --expected-iboot mBoot-20457.41.3

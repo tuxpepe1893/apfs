@@ -90,6 +90,7 @@ fn correlates_tickets_without_selecting_by_index_or_generation() {
     let r = Report {
         records: decode(&data, &f).unwrap(),
         ean: BTreeMap::new(),
+        baseline: Baseline::default(),
     };
     assert_eq!(r.records[1].ean_key, "ifw1");
     assert_eq!(r.records[1].generation, 10);
@@ -167,7 +168,7 @@ fn checks_inner_bundle_ticket_digests_duplicates_and_padding() {
     let d = sha384(&t);
     let obj = img4(&p, &t);
     let mut good = stage::build_ean_inner_bundle(9, &d, &[&obj]).unwrap();
-    assert_eq!(decode_ean(&good, &d).unwrap(), ["dcpf"]);
+    assert_eq!(decode_ean(&good, &d).unwrap().tags, ["dcpf"]);
     assert!(decode_ean(&good, &[0; 48]).is_err());
     *good.last_mut().unwrap() = 1;
     assert!(decode_ean(&good, &d).is_err());
@@ -185,15 +186,14 @@ fn checks_payloads_against_one_observed_extent() {
     let mut report = Report {
         records: decode(&data, &f).unwrap(),
         ean: BTreeMap::new(),
+        baseline: Baseline::default(),
     };
-    report.ean.insert("ifw1".into(), vec!["dcpf".into()]);
-    report.ean.insert("nefw".into(), vec!["aupr".into()]);
     let component = |tag: &[u8; 4], role| stage::VerifiedComponent {
         manifest_key: String::new(),
         role,
         archive_path: String::new(),
         tag: Some(*tag),
-        raw_bytes: vec![0; 100],
+        raw_bytes: im4p(tag, b"fixture"),
         stitched_img4: None,
         sha384_hex: String::new(),
         manifest_digest_checked: true,
@@ -207,13 +207,81 @@ fn checks_payloads_against_one_observed_extent() {
         component(b"dcpf", EanFirmware),
         component(b"ibot", PrimaryBoot),
     ];
+    let ticket = im4m(
+        &[],
+        &candidate
+            .iter()
+            .map(|c| (c.tag.as_ref().unwrap(), sha384(&c.raw_bytes)))
+            .collect::<Vec<_>>(),
+    );
+    report.baseline.ticket = ticket.clone();
+    let hash = sha384(&ticket);
+    let image = |idx: usize| stitch_img4(&candidate[idx].raw_bytes, &ticket).unwrap();
+    report.baseline.sep_digest = Some(sha384(&image(2)));
+    for (key, idx) in [("ifw1", 4), ("nefw", 3)] {
+        let bytes = stage::build_ean_inner_bundle(1, &hash, &[&image(idx)]).unwrap();
+        report
+            .ean
+            .insert(key.into(), decode_ean(&bytes, &hash).unwrap());
+    }
     let j = report.candidate(&candidate).unwrap();
-    assert_eq!(j.get("nor_raw_bytes"), Some(&J::Int(200)));
+    let raw_size = candidate[0].raw_bytes.len() + candidate[1].raw_bytes.len();
+    assert_eq!(j.get("nor_raw_bytes"), Some(&J::Int(raw_size as i64)));
     assert_eq!(
         j.get("unmapped_tags"),
         Some(&J::Array(vec![J::Str("ibot".into())]))
     );
+    let files = BTreeMap::from([("SystemVersion.plist", b"exact".to_vec())]);
+    assert!(report.reference(&candidate, &files).is_err());
+    for c in &candidate[..5] {
+        let name = String::from_utf8(c.tag.unwrap().into()).unwrap();
+        report.baseline.digests.insert(name, sha384(&c.raw_bytes));
+    }
+    report
+        .baseline
+        .metadata
+        .insert("SystemVersion.plist".into(), sha384(b"exact"));
+    assert!(report.reference(&candidate, &files).is_err());
+    report
+        .baseline
+        .digests
+        .insert("ibot".into(), sha384(&candidate[5].raw_bytes));
+    let reference = report.reference(&candidate, &files).unwrap();
+    assert_eq!(
+        reference
+            .get("reconstructed")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(
+        report
+            .reference(
+                &candidate,
+                &BTreeMap::from([("SystemVersion.plist", b"wrong".to_vec())])
+            )
+            .is_err()
+    );
+    report.ean.get_mut("nefw").unwrap().generation += 1;
+    assert!(report.reference(&candidate, &files).is_err());
+    report.ean.get_mut("nefw").unwrap().generation -= 1;
+    assert_eq!(
+        reference
+            .get("identical_sfr_metadata")
+            .unwrap()
+            .get("SystemVersion.plist"),
+        Some(&J::Bool(true))
+    );
+    assert_eq!(
+        reference.get("missing_current_digest"),
+        Some(&J::Array(vec![]))
+    );
+    candidate[0].raw_bytes[0] = 1;
+    assert!(report.reference(&candidate, &files).is_err());
     assert!(report.candidate(&candidate[1..]).is_err());
-    candidate[0].raw_bytes.resize(SLOT - 100, 0);
+    let limit = SLOT - candidate[1].raw_bytes.len();
+    candidate[0].raw_bytes.resize(limit, 0);
     assert!(report.candidate(&candidate).is_err());
 }

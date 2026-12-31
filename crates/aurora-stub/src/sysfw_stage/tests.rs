@@ -1572,3 +1572,15 @@ fn expanded_firmware_checks_only_update_im4ps_and_verifies_shared_path_tags() {
     assert!(verify_components(&zip, "", &entries(sha384(&display)), None, true).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ean_layout_is_independent_of_dictionary_order() {
+    let order = ["logo".to_owned(), "dcpf".to_owned()];
+    let a = ("dcpf", b"screen".as_slice());
+    let b = ("logo", b"art".as_slice());
+    assert_eq!(ordered_ean(&order, [a, b].into_iter()).unwrap(), [b.1, a.1]);
+    assert!(ordered_ean(&order, [a].into_iter()).is_err());
+    assert!(ordered_ean(&order, [a, a, b].into_iter()).is_err());
+    assert!(ordered_ean(&order[..1], [a, b].into_iter()).is_err());
+    assert!(ordered_ean(&["dcpf".into(), "dcpf".into()], [a, b].into_iter()).is_err());
+}
