@@ -286,14 +286,29 @@ impl Journal {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let done = self.path.with_extension(format!("journal.done-{stamp}"));
-        let bytes = fs::read(&self.path)?;
-        if bytes != self.encode_prefix(self.steps.len()).as_bytes() {
-            refuse!("journal changed before closing the update");
-        }
-        archive_exclusive(&self.path, &done)?;
+        self.close_at(stamp)
+    }
+
+    fn close_at(&mut self, mut stamp: u64) -> Result<PathBuf> {
+        // Two completions can share a clock tick, including after a clock
+        // adjustment. Recovery recognises only numeric journal.done- names.
+        // Start at the timestamp and reserve the next free number atomically.
+        let expected = self.encode_prefix(self.steps.len());
+        let done = loop {
+            let done = self.path.with_extension(format!("journal.done-{stamp}"));
+            if fs::read(&self.path)? != expected.as_bytes() {
+                refuse!("journal changed before closing the update");
+            }
+            match archive_exclusive(&self.path, &done) {
+                Ok(()) => break done,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    stamp = stamp.checked_add(1).ok_or(e)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         sync_dir(&self.path)?;
-        self.closed_sha256 = Some(hex(&crate::hash::sha256(&bytes)));
+        self.closed_sha256 = Some(hex(&crate::hash::sha256(expected.as_bytes())));
         self.steps.clear();
         self.baseline = None;
         Ok(done)
@@ -517,6 +532,38 @@ mod tests {
             Err(Error::Refused(reason)) if reason.contains(":2: malformed journal")
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), bad_step);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn completed_journals_keep_distinct_numeric_names_on_clock_collision() {
+        let dir = std::env::temp_dir().join(format!("completed-archive-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let live = dir.join("update.journal");
+        for i in 0..3u8 {
+            let mut journal = Journal::load(&live, [i; 16]).unwrap();
+            let bytes = journal.encode_prefix(0);
+            fs::write(&live, &bytes).unwrap();
+            let done = journal.close_at(42).unwrap();
+            assert_eq!(done, live.with_extension(format!("journal.done-{}", 42 + i)));
+            assert_eq!(journal.closed_sha256, Some(hex(&crate::hash::sha256(bytes.as_bytes()))));
+            assert!(!live.exists());
+        }
+        for i in 0..3u8 {
+            let done = live.with_extension(format!("journal.done-{}", 42 + i));
+            let expected = Journal::load(&live, [i; 16]).unwrap().encode_prefix(0);
+            assert_eq!(fs::read_to_string(done).unwrap(), expected);
+        }
+        let mut journal = Journal::load(&live, [3; 16]).unwrap();
+        assert!(matches!(journal.close_at(42),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+        fs::write(&live, journal.encode_prefix(0)).unwrap();
+        let last = live.with_extension(format!("journal.done-{}", u64::MAX));
+        fs::write(&last, b"previous").unwrap();
+        assert!(matches!(journal.close_at(u64::MAX),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(last).unwrap(), b"previous");
+        assert!(live.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

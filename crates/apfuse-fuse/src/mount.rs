@@ -77,6 +77,11 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
             feature: "writing a volume with an unsupported key-upgrade layout",
             ..
         } => Some("the volume's key-upgrade feature layout is not supported for writing"),
+        apfuse_core::Error::Unsupported { feature, .. }
+            if *feature == apfuse_fs::write::REVERT_PENDING =>
+        {
+            Some("macOS has yet to revert it to a snapshot, which would discard what is written")
+        }
         // Session::open refuses a writable sealed volume with this.
         apfuse_core::Error::ReadOnly => Some("a sealed system volume cannot be written"),
         _ => None,
@@ -87,6 +92,7 @@ impl Mount {
     /// Mount a volume, or one of its snapshots when named.
     ///
     /// A snapshot is frozen, so it is read-only whatever was asked for.
+    #[allow(dead_code)]
     pub fn open_at(
         dev: Arc<dyn Device>,
         selector: apfuse_core::volume_select::VolumeSelector,
@@ -94,7 +100,23 @@ impl Mount {
         experiment: bool,
         snapshot: Option<&[u8]>,
     ) -> Result<Self> {
-        let (cx, slot) = apfuse_fs::keybag::open_selected(dev, selector)?;
+        Self::open_at_with_tier2(dev, None, selector, read_only, experiment, snapshot)
+    }
+
+    /// Mount a single-device or two-tier Fusion volume (read-only when `tier2`
+    /// is supplied).
+    pub fn open_at_with_tier2(
+        dev: Arc<dyn Device>,
+        tier2: Option<Arc<dyn Device>>,
+        selector: apfuse_core::volume_select::VolumeSelector,
+        read_only: bool,
+        experiment: bool,
+        snapshot: Option<&[u8]>,
+    ) -> Result<Self> {
+        let (cx, slot) = match tier2 {
+            Some(t2) => apfuse_fs::keybag::open_selected_fusion(dev, t2, selector)?,
+            None => apfuse_fs::keybag::open_selected(dev, selector)?,
+        };
         // Writing an encrypted volume is experimental in both frontends.
         if !read_only && !experiment && snapshot.is_none() && cx.volume_key().is_some() {
             return Err(apfuse_core::Error::Unsupported {
@@ -287,6 +309,13 @@ mod tests {
             read_only_reason(&Error::Unsupported {
                 feature: "volume read-only compatible",
                 bits: 0x1,
+            })
+            .is_some()
+        );
+        assert!(
+            read_only_reason(&Error::Unsupported {
+                feature: apfuse_fs::write::REVERT_PENDING,
+                bits: 1,
             })
             .is_some()
         );
